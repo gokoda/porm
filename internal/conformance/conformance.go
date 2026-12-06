@@ -7,12 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gokoda/core/ddd"
 	"github.com/gokoda/core/errs"
 	"github.com/gokoda/core/event"
+	"github.com/gokoda/core/meta"
 	"github.com/gokoda/porm"
 )
 
@@ -48,6 +50,13 @@ type Employee struct {
 	Name string `db:"name"`
 }
 
+// Account soft-deletes and has a unique email.
+type Account struct {
+	ID        string     `db:"id,pk"`
+	Email     string     `db:"email,unique"`
+	DeletedAt *time.Time `db:"deleted_at,soft_delete"`
+}
+
 // Schema is the DDL the Postgres run needs.
 const Schema = `
 CREATE TABLE pay_runs (
@@ -61,6 +70,11 @@ CREATE TABLE pay_runs (
 CREATE TABLE employees (
     id   text COLLATE "C" PRIMARY KEY,
     name text NOT NULL
+);
+CREATE TABLE accounts (
+    id         text COLLATE "C" PRIMARY KEY,
+    email      text NOT NULL UNIQUE,
+    deleted_at timestamptz
 );`
 
 // Env is one backend under test, fresh for each call of New.
@@ -68,6 +82,7 @@ type Env struct {
 	Tx        porm.Transactor
 	PayRuns   *porm.Repo[PayRun]
 	Employees *porm.Repo[Employee]
+	Accounts  *porm.Repo[Account]
 	Messages  func(t *testing.T) []event.Message
 }
 
@@ -85,6 +100,11 @@ func Run(t *testing.T, newEnv func(t *testing.T) Env) {
 		"FirstCountExists": testFirstCountExists,
 		"Page":             testPage,
 		"BadQueries":       testBadQueries,
+		"SoftDelete":       testSoftDelete,
+		"Unique":           testUnique,
+		"Batch":            testBatch,
+		"NestedTx":         testNestedTx,
+		"EventTrace":       testEventTrace,
 	}
 	for name, fn := range tests {
 		t.Run(name, func(t *testing.T) { fn(t, newEnv(t)) })
@@ -426,5 +446,156 @@ func testBadQueries(t *testing.T, e Env) {
 	wantKind(t, err, errs.KindInvalid, "bad cursor")
 	if _, err := e.PayRuns.Where("status = ?").All(ctx); err == nil {
 		t.Error("placeholder without argument should fail")
+	}
+}
+
+func testSoftDelete(t *testing.T, e Env) {
+	ctx := context.Background()
+	for _, id := range []string{"acc_1", "acc_2"} {
+		if err := e.Accounts.Insert(ctx, &Account{ID: id, Email: id + "@x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Accounts.Delete(ctx, "acc_1"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.Accounts.Find(ctx, "acc_1")
+	wantKind(t, err, errs.KindNotFound, "find soft-deleted")
+	wantKind(t, e.Accounts.Delete(ctx, "acc_1"), errs.KindNotFound, "delete twice")
+	wantKind(t, e.Accounts.Update(ctx, &Account{ID: "acc_1", Email: "x@x"}), errs.KindNotFound, "update soft-deleted")
+
+	if n, _ := e.Accounts.Query().Count(ctx); n != 1 {
+		t.Errorf("Count = %d, want 1", n)
+	}
+	all, _ := e.Accounts.Query().WithDeleted().Order("id").All(ctx)
+	if len(all) != 2 || all[0].DeletedAt == nil || all[1].DeletedAt != nil {
+		t.Errorf("WithDeleted = %+v", all)
+	}
+	if n, _ := e.Accounts.Query().WithDeleted().Count(ctx); n != 2 {
+		t.Errorf("Count WithDeleted = %d", n)
+	}
+
+	if err := e.Accounts.Restore(ctx, "acc_1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := e.Accounts.Find(ctx, "acc_1"); err != nil || got.DeletedAt != nil {
+		t.Errorf("restored = %+v, %v", got, err)
+	}
+	wantKind(t, e.Accounts.Restore(ctx, "acc_1"), errs.KindNotFound, "restore a live row")
+
+	if err := e.Accounts.Purge(ctx, "acc_1"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := e.Accounts.Query().WithDeleted().Count(ctx); n != 1 {
+		t.Errorf("Purge should remove the row: %d left", n)
+	}
+	wantKind(t, e.Accounts.Purge(ctx, "acc_missing"), errs.KindNotFound, "purge missing")
+	if err := e.Employees.Restore(ctx, "emp_1"); err == nil {
+		t.Error("Restore without a soft_delete column should fail")
+	}
+}
+
+func testUnique(t *testing.T, e Env) {
+	ctx := context.Background()
+	if err := e.Accounts.Insert(ctx, &Account{ID: "acc_1", Email: "ada@x"}); err != nil {
+		t.Fatal(err)
+	}
+	wantKind(t, e.Accounts.Insert(ctx, &Account{ID: "acc_2", Email: "ada@x"}), errs.KindConflict, "duplicate email on insert")
+	if err := e.Accounts.Insert(ctx, &Account{ID: "acc_2", Email: "bob@x"}); err != nil {
+		t.Fatal(err)
+	}
+	wantKind(t, e.Accounts.Update(ctx, &Account{ID: "acc_2", Email: "ada@x"}), errs.KindConflict, "duplicate email on update")
+	if err := e.Accounts.Update(ctx, &Account{ID: "acc_2", Email: "bob2@x"}); err != nil {
+		t.Errorf("changing to a free email: %v", err)
+	}
+}
+
+func testBatch(t *testing.T, e Env) {
+	ctx := context.Background()
+	a, b := run("run_a", "draft", 1, 0), run("run_b", "draft", 2, 1)
+	_ = a.Approve("ada")
+	if err := e.PayRuns.SaveAll(ctx, a, b); err != nil {
+		t.Fatal(err)
+	}
+	if a.Version != 1 || b.Version != 1 || len(a.Events()) != 0 || len(e.Messages(t)) != 1 {
+		t.Errorf("SaveAll: versions %d/%d, %d events left, %d messages", a.Version, b.Version, len(a.Events()), len(e.Messages(t)))
+	}
+
+	c, dup := run("run_c", "draft", 3, 0), run("run_a", "draft", 4, 0)
+	err := e.PayRuns.SaveAll(ctx, c, dup) // dup is new (version 0) but its ID exists
+	wantKind(t, err, errs.KindConflict, "SaveAll with a duplicate")
+	if _, err := e.PayRuns.Find(ctx, "run_c"); !errs.Is(err, errs.KindNotFound) {
+		t.Error("SaveAll must be all or nothing")
+	}
+	if c.Version != 0 {
+		t.Errorf("failed SaveAll should restore versions, got %d", c.Version)
+	}
+
+	bulk := make([]*Employee, 250)
+	for i := range bulk {
+		bulk[i] = &Employee{ID: fmt.Sprintf("emp_%03d", i), Name: "x"}
+	}
+	if err := e.Employees.InsertAll(ctx, bulk...); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := e.Employees.Query().Count(ctx); n != 250 {
+		t.Errorf("InsertAll count = %d", n)
+	}
+	if err := e.Employees.InsertAll(ctx); err != nil {
+		t.Error("InsertAll with nothing should be a no-op")
+	}
+	vs := []*PayRun{run("run_x", "draft", 1, 0), run("run_y", "draft", 1, 0)}
+	if err := e.PayRuns.InsertAll(ctx, vs...); err != nil || vs[0].Version != 1 {
+		t.Errorf("InsertAll versioned: %v, v%d", err, vs[0].Version)
+	}
+	clash := []*PayRun{run("run_z", "draft", 1, 0), run("run_x", "draft", 1, 0)}
+	wantKind(t, e.PayRuns.InsertAll(ctx, clash...), errs.KindConflict, "InsertAll duplicate")
+	if clash[0].Version != 0 {
+		t.Error("failed InsertAll should restore versions")
+	}
+}
+
+func testNestedTx(t *testing.T, e Env) {
+	ctx := context.Background()
+	err := porm.Tx(ctx, e.Tx, func(ctx context.Context) error {
+		if err := e.Employees.Insert(ctx, &Employee{ID: "emp_1", Name: "a"}); err != nil {
+			return err
+		}
+		inner := porm.Tx(ctx, e.Tx, func(ctx context.Context) error {
+			if err := e.Employees.Insert(ctx, &Employee{ID: "emp_2", Name: "b"}); err != nil {
+				return err
+			}
+			return errors.New("inner fails")
+		})
+		if inner == nil {
+			return errors.New("inner error lost")
+		}
+		return e.Employees.Insert(ctx, &Employee{ID: "emp_3", Name: "c"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := e.Employees.Order("id").All(ctx)
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.ID)
+	}
+	if strings.Join(got, ",") != "emp_1,emp_3" {
+		t.Errorf("rows = %v: a failed nested tx must undo only its own work", got)
+	}
+}
+
+func testEventTrace(t *testing.T, e Env) {
+	ctx := meta.WithCausationID(meta.WithRequestID(context.Background(), "req_trace"), "evt_cause")
+	p := run("run_1", "draft", 1, 0)
+	_ = e.PayRuns.Save(ctx, p)
+	_ = p.Approve("ada")
+	if err := e.PayRuns.Save(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	m := e.Messages(t)[0]
+	if !strings.HasPrefix(m.ID, "evt_") || m.Headers[event.HeaderRequestID] != "req_trace" || m.Headers[event.HeaderCausationID] != "evt_cause" ||
+		m.Headers[event.HeaderAggregateType] != "PayRun" || m.Headers[event.HeaderAggregateVersion] != "2" {
+		t.Errorf("message = %+v", m)
 	}
 }

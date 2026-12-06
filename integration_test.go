@@ -94,19 +94,23 @@ func freshDB(t *testing.T, withoutOutbox bool) *pg.DB {
 func outbox(t *testing.T, db *pg.DB) []event.Message {
 	t.Helper()
 	type row struct {
-		ID   string    `db:"id"`
-		Name string    `db:"name"`
-		Key  string    `db:"key"`
-		At   time.Time `db:"occurred_at"`
-		Data []byte    `db:"data"`
+		ID      string            `db:"id"`
+		Name    string            `db:"name"`
+		Key     string            `db:"key"`
+		At      time.Time         `db:"occurred_at"`
+		Headers map[string]string `db:"headers"`
+		Data    []byte            `db:"data"`
 	}
-	rows, err := porm.Raw[row](context.Background(), db, `SELECT id, name, key, occurred_at, data FROM porm_outbox ORDER BY seq`)
+	rows, err := porm.Raw[row](context.Background(), db, `SELECT id, name, key, occurred_at, headers, data FROM porm_outbox ORDER BY seq`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := make([]event.Message, len(rows))
 	for i, r := range rows {
-		out[i] = event.Message{ID: r.ID, Name: r.Name, Key: r.Key, Time: r.At, Data: r.Data}
+		if len(r.Headers) == 0 {
+			r.Headers = nil
+		}
+		out[i] = event.Message{ID: r.ID, Name: r.Name, Key: r.Key, Time: r.At, Headers: r.Headers, Data: r.Data}
 	}
 	return out
 }
@@ -118,6 +122,7 @@ func TestIntegrationConformance(t *testing.T) {
 			Tx:        db,
 			PayRuns:   porm.NewRepo[conformance.PayRun](db),
 			Employees: porm.NewRepo[conformance.Employee](db),
+			Accounts:  porm.NewRepo[conformance.Account](db),
 			Messages:  func(t *testing.T) []event.Message { return outbox(t, db) },
 		}
 	})
@@ -343,4 +348,23 @@ func TestIntegrationRelayCleansUp(t *testing.T) {
 	startRelay(t, porm.NewRelay(db, &recorder{}, porm.WithInterval(10*time.Millisecond),
 		porm.WithRetention(time.Nanosecond), porm.WithRelayLogger(quiet)))
 	waitFor(t, "published rows deleted", func() bool { return countWhere(t, db, "true") == 0 })
+}
+
+func TestIntegrationRelayWakesOnNotify(t *testing.T) {
+	db := freshDB(t, false)
+	pub := &recorder{}
+	// A long poll interval: only LISTEN/NOTIFY can make delivery fast.
+	startRelay(t, porm.NewRelay(db, pub, porm.WithInterval(30*time.Second), porm.WithRelayLogger(quiet)))
+	time.Sleep(300 * time.Millisecond) // let it take the lock and start listening
+	start := time.Now()
+	runs := porm.NewRepo[conformance.PayRun](db)
+	p := &conformance.PayRun{Root: ddd.Root{ID: "run_n"}, Status: "draft", CreatedAt: time.Now()}
+	_ = p.Approve("ada")
+	if err := runs.Save(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "notified delivery", func() bool { return len(pub.names()) == 1 })
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("delivery took %v; the relay should wake on NOTIFY", d)
+	}
 }

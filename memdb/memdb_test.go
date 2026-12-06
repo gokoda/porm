@@ -20,6 +20,7 @@ func env(t *testing.T) conformance.Env {
 		Tx:        db,
 		PayRuns:   Repo[conformance.PayRun](db),
 		Employees: Repo[conformance.Employee](db),
+		Accounts:  Repo[conformance.Account](db),
 		Messages:  func(*testing.T) []event.Message { return db.Messages() },
 	}
 }

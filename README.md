@@ -30,7 +30,10 @@ a.Add(porm.NewRelay(db, publisher))    // publishes the outbox, in order, one re
 | `Update(ctx, m)` | `UPDATE … WHERE version = $n`; a stale model is `errs.KindConflict` with code `version_conflict` |
 | `Upsert(ctx, m)` | insert or overwrite, no version check |
 | `Save(ctx, m)` | insert (version 0) or update, plus the aggregate's recorded events into the outbox, in one transaction |
-| `Delete(ctx, id)` | removes the row, or `errs.KindNotFound` |
+| `SaveAll(ctx, ms...)` | several aggregates and their events in one transaction: all or nothing |
+| `InsertAll(ctx, ms...)` | bulk insert in as few statements as possible (no events) |
+| `Delete(ctx, id)` | removes the row, or sets its `soft_delete` column; `errs.KindNotFound` if missing |
+| `Purge(ctx, id)` / `Restore(ctx, id)` | always remove the row / undo a soft delete |
 
 ## Queries
 
@@ -48,11 +51,11 @@ totals, err := porm.Raw[Total](ctx, db, `SELECT status, count(*) AS n FROM pay_r
 
 ## Mapping
 
-`db:"column"` names a column, `db:"column,pk"` the primary key, `db:"column,version"` the optimistic-lock version, `db:"-"` skips a field. Untagged exported fields map to snake_case, embedded structs are flattened, and the table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
+`db:"column"` names a column, `db:"column,pk"` the primary key, `db:"column,version"` the optimistic-lock version, `db:"deleted_at,soft_delete"` a `*time.Time` that makes `Delete` soft (queries skip deleted rows unless `.WithDeleted()`), `db:"column,unique"` a unique column (checked by memdb; declare the constraint in your migration), `db:"-"` skips a field. Untagged exported fields map to snake_case, embedded structs are flattened, and the table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
 
 ## Outbox
 
-Add `porm.OutboxSQL` to a migration (or call `porm.CreateOutbox`). `Save` writes events there in the aggregate's transaction; `porm.AddToOutbox` writes other messages. The `Relay` publishes them at least once and in order through any `event.Publisher`: one replica leads via an advisory lock, retryable failures are retried with backoff without letting later messages overtake, and messages rejected as invalid are marked failed and skipped.
+Add `porm.OutboxSQL` to a migration (or call `porm.CreateOutbox`). `Save` writes events there in the aggregate's transaction; `porm.AddToOutbox` writes other messages. Events carry their ID, aggregate type and version, and the request (correlation) and causing-event IDs from the context. The `Relay` wakes on `LISTEN/NOTIFY` as soon as a transaction with events commits and publishes them at least once and in order through any `event.Publisher`: one replica leads via an advisory lock, retryable failures are retried with backoff without letting later messages overtake, and messages rejected as invalid are marked failed and skipped.
 
 ## Tests without a database
 
