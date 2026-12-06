@@ -1,0 +1,255 @@
+// Package porm is a light, explicit ORM for Postgres on top of
+// github.com/gokoda/plug/pg. It maps structs with `db` tags, saves DDD
+// aggregates with optimistic concurrency and a transactional outbox, and
+// queries with bound parameters only.
+//
+//	type PayRun struct {
+//		ddd.Root                       // id (pk) and version
+//		Status string `db:"status"`
+//	}
+//
+//	payruns := porm.NewRepo[PayRun](db)
+//	p, err := payruns.Find(ctx, id)
+//	err = payruns.Save(ctx, p) // UPDATE … WHERE version = $n, events into the outbox
+//	list, err := payruns.Where("status = ?", "draft").Order("id DESC").Limit(50).All(ctx)
+//
+// Transactions travel in the context (see Tx): every repository call made
+// with the context inside Tx joins the transaction. For unit tests,
+// porm/memdb returns the same *Repo backed by memory.
+//
+// Mapping: `db:"column"` names a column, `db:"column,pk"` marks the primary
+// key, `db:"column,version"` the optimistic-lock version, and `db:"-"`
+// skips a field. Untagged exported fields map to their snake_case names, and
+// embedded structs (such as ddd.Root) are flattened. The table is the
+// result of a TableName() string method, or the snake_case plural of the
+// type name (PayRun → pay_runs).
+//
+// Trade-offs: Order accepts column names only (no expressions) so ORDER BY
+// can't carry injected SQL; use Raw for anything the builder can't express.
+// Repositories return *T so aggregates with pointer-receiver methods work
+// directly.
+package porm
+
+import (
+	"context"
+	"reflect"
+
+	"github.com/gokoda/core/ddd"
+	"github.com/gokoda/core/errs"
+	"github.com/gokoda/core/event"
+	"github.com/gokoda/plug/pg"
+	"github.com/gokoda/porm/internal/model"
+)
+
+// Backend stores one model type. porm's Postgres backend and porm/memdb
+// implement it; services don't need it unless they write another backend.
+//
+// Version semantics (when the model has a version column): Insert stores
+// the model as given; Update writes only if the stored version equals the
+// model's version and stores version+1, returning an errs.KindConflict
+// error with code "version_conflict" otherwise; Upsert stores version 1 for
+// new rows and stored+1 for existing ones and returns the new version.
+// Backends never modify the model passed in, except Find and Select, which
+// fill new values.
+type Backend[T any] interface {
+	Find(ctx context.Context, id any) (*T, error)
+	Insert(ctx context.Context, m *T) error
+	Update(ctx context.Context, m *T) error
+	Upsert(ctx context.Context, m *T) (version int64, err error)
+	Delete(ctx context.Context, id any) error
+	Select(ctx context.Context, q Spec) ([]*T, error)
+	Count(ctx context.Context, q Spec) (int64, error)
+	// AddMessages writes messages to the outbox, in the transaction in ctx.
+	AddMessages(ctx context.Context, msgs []event.Message) error
+	Transactor
+}
+
+// Spec is a query as backends receive it.
+type Spec struct {
+	Where []Cond          // AND-ed; each SQL uses ? placeholders
+	Order []model.OrderBy // empty means unordered
+	Limit int             // zero means no limit
+	After []any           // keyset values, one per Order term; nil means from the start
+}
+
+// Cond is one WHERE condition with its arguments.
+type Cond struct {
+	SQL  string
+	Args []any
+}
+
+// Transactor runs a function in a transaction carried by its context.
+// *pg.DB and *memdb.DB implement it.
+type Transactor interface {
+	Tx(ctx context.Context, fn func(ctx context.Context) error, opts ...pg.TxOption) error
+}
+
+// Tx runs fn in a transaction of t. Every repository call made with the
+// context passed to fn joins it; fn's error rolls everything back. Nested
+// calls join the outer transaction.
+func Tx(ctx context.Context, t Transactor, fn func(ctx context.Context) error, opts ...pg.TxOption) error {
+	return t.Tx(ctx, fn, opts...)
+}
+
+// Repo reads and writes values of the struct type T.
+type Repo[T any] struct {
+	b Backend[T]
+	s *model.Schema
+}
+
+// NewRepo returns a Postgres repository for T. It panics if T can't be
+// mapped (no primary key, duplicate columns, bad tags): models are fixed at
+// compile time, so that is a programming error caught by the first test.
+func NewRepo[T any](db *pg.DB) *Repo[T] {
+	s := mustSchema[T]()
+	return &Repo[T]{b: newPGBackend[T](db, s), s: s}
+}
+
+// NewRepoWith returns a repository for T on another backend, such as
+// porm/memdb. It panics if T can't be mapped.
+func NewRepoWith[T any](b Backend[T]) *Repo[T] {
+	return &Repo[T]{b: b, s: mustSchema[T]()}
+}
+
+func mustSchema[T any]() *model.Schema {
+	s, err := model.Of[T](true)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+// Find returns the row with the given primary key, or an errs.KindNotFound
+// error.
+func (r *Repo[T]) Find(ctx context.Context, id any) (*T, error) { return r.b.Find(ctx, id) }
+
+// Insert adds m. A versioned model is stored at version 1 and m's version
+// is set to 1. A duplicate key is an errs.KindConflict error.
+func (r *Repo[T]) Insert(ctx context.Context, m *T) error {
+	old, ok := r.version(m)
+	if ok {
+		r.setVersion(m, 1)
+	}
+	if err := r.b.Insert(ctx, m); err != nil {
+		if ok {
+			r.setVersion(m, old)
+		}
+		return err
+	}
+	return nil
+}
+
+// Update writes every column of m. For a versioned model it succeeds only
+// if the stored version still equals m's (optimistic concurrency), then
+// increments m's version; otherwise it returns an errs.KindConflict error
+// with code "version_conflict". A missing row is errs.KindNotFound.
+func (r *Repo[T]) Update(ctx context.Context, m *T) error {
+	if err := r.b.Update(ctx, m); err != nil {
+		return err
+	}
+	if v, ok := r.version(m); ok {
+		r.setVersion(m, v+1)
+	}
+	return nil
+}
+
+// Upsert inserts m, or overwrites the row with the same primary key without
+// a version check. m's version is set to the stored version.
+func (r *Repo[T]) Upsert(ctx context.Context, m *T) error {
+	v, err := r.b.Upsert(ctx, m)
+	if err != nil {
+		return err
+	}
+	if _, ok := r.version(m); ok {
+		r.setVersion(m, v)
+	}
+	return nil
+}
+
+// Delete removes the row with the given primary key, or returns an
+// errs.KindNotFound error.
+func (r *Repo[T]) Delete(ctx context.Context, id any) error { return r.b.Delete(ctx, id) }
+
+// Save stores an aggregate and its recorded events in one transaction
+// (joining the one in ctx, if any). A versioned model at version 0 is
+// inserted, otherwise updated with the version check; a model without a
+// version column is upserted. If T embeds ddd.Root, the events recorded
+// since the last save are written to the outbox and cleared once saved.
+//
+// If the transaction fails, m's version and events are left as they were.
+// If Save joined an outer transaction that later rolls back, m is not
+// restored: reload it before retrying.
+func (r *Repo[T]) Save(ctx context.Context, m *T) error {
+	agg, isAgg := any(m).(ddd.Aggregate)
+	before, versioned := r.version(m)
+	err := r.b.Tx(ctx, func(ctx context.Context) error {
+		var err error
+		switch {
+		case versioned && before == 0:
+			err = r.Insert(ctx, m)
+		case versioned:
+			err = r.Update(ctx, m)
+		default:
+			err = r.Upsert(ctx, m)
+		}
+		if err != nil || !isAgg {
+			return err
+		}
+		evs := agg.AggregateRoot().Events()
+		if len(evs) == 0 {
+			return nil
+		}
+		msgs, err := event.Marshal(evs...)
+		if err != nil {
+			return err
+		}
+		return r.b.AddMessages(ctx, msgs)
+	})
+	if err != nil {
+		if versioned {
+			r.setVersion(m, before)
+		}
+		return err
+	}
+	if isAgg {
+		agg.AggregateRoot().PullEvents()
+	}
+	return nil
+}
+
+// Query starts an empty query: every row, unordered.
+func (r *Repo[T]) Query() *Query[T] { return &Query[T]{r: r} }
+
+// Where starts a query with a condition; see Query.Where.
+func (r *Repo[T]) Where(cond string, args ...any) *Query[T] { return r.Query().Where(cond, args...) }
+
+// Order starts a query with an order; see Query.Order.
+func (r *Repo[T]) Order(order string) *Query[T] { return r.Query().Order(order) }
+
+// Limit starts a query with a limit; see Query.Limit.
+func (r *Repo[T]) Limit(n int) *Query[T] { return r.Query().Limit(n) }
+
+func (r *Repo[T]) version(m *T) (int64, bool) {
+	if r.s.Version == nil {
+		return 0, false
+	}
+	return r.s.Value(reflect.ValueOf(m), r.s.Version).Int(), true
+}
+
+func (r *Repo[T]) setVersion(m *T, v int64) {
+	r.s.Value(reflect.ValueOf(m), r.s.Version).SetInt(v)
+}
+
+// notFound and versionConflict build the errors both backends return.
+func notFound(s *model.Schema, id any) error {
+	return errs.NotFound("%s %v not found", s.Table, id)
+}
+
+func versionConflict(s *model.Schema, id any) error {
+	return errs.Conflict("%s %v was changed by someone else; reload it and try again", s.Table, id).
+		WithCode("version_conflict")
+}
+
+// ErrNotFound reports whether err is an errs.KindNotFound error, for
+// readability at call sites: if porm.ErrNotFound(err) { … }.
+func ErrNotFound(err error) bool { return errs.Is(err, errs.KindNotFound) }
