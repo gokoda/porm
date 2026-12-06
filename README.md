@@ -11,19 +11,14 @@ go get github.com/gokoda/porm
 ## Quick start
 
 ```go
-type PayRun struct {
-	ddd.Root                          // id (pk) + version
-	Status string `db:"status"`
-}
-
-payruns := porm.NewRepo[PayRun](db)   // db from pg.Open
+payruns := porm.NewRepo[PayRun](db)    // PayRun embeds ddd.Root (id + version); db from pg.Open
 err := porm.Tx(ctx, db, func(ctx context.Context) error {
 	p, err := payruns.Find(ctx, id)
 	if err != nil { return err }
 	if err := p.Approve(by); err != nil { return err }
-	return payruns.Save(ctx, p)       // WHERE version = $n, events into the outbox
+	return payruns.Save(ctx, p)        // WHERE version = $n, events into the outbox
 })
-a.Add(porm.NewRelay(db, publisher))   // publishes the outbox, in order, one replica at a time
+a.Add(porm.NewRelay(db, publisher))    // publishes the outbox, in order, one replica at a time
 ```
 
 ## Repositories
