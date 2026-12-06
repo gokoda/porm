@@ -240,16 +240,6 @@ func (r *Repo[T]) setVersion(m *T, v int64) {
 	r.s.Value(reflect.ValueOf(m), r.s.Version).SetInt(v)
 }
 
-// notFound and versionConflict build the errors both backends return.
-func notFound(s *model.Schema, id any) error {
-	return errs.NotFound("%s %v not found", s.Table, id)
-}
-
-func versionConflict(s *model.Schema, id any) error {
-	return errs.Conflict("%s %v was changed by someone else; reload it and try again", s.Table, id).
-		WithCode("version_conflict")
-}
-
 // ErrNotFound reports whether err is an errs.KindNotFound error, for
 // readability at call sites: if porm.ErrNotFound(err) { … }.
 func ErrNotFound(err error) bool { return errs.Is(err, errs.KindNotFound) }

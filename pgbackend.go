@@ -39,7 +39,7 @@ func (b *pgBackend[T]) Find(ctx context.Context, id any) (*T, error) {
 		return nil, err
 	}
 	if len(rows) == 0 {
-		return nil, notFound(b.s, id)
+		return nil, model.NotFound(b.s, id)
 	}
 	return rows[0], nil
 }
@@ -137,9 +137,9 @@ func (b *pgBackend[T]) Update(ctx context.Context, m *T) error {
 		return err
 	}
 	if exists && b.s.Version != nil {
-		return versionConflict(b.s, id)
+		return model.VersionConflict(b.s, id)
 	}
-	return notFound(b.s, id)
+	return model.NotFound(b.s, id)
 }
 
 func (b *pgBackend[T]) Upsert(ctx context.Context, m *T) (int64, error) {
@@ -177,7 +177,7 @@ func (b *pgBackend[T]) Delete(ctx context.Context, id any) error {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return notFound(b.s, id)
+		return model.NotFound(b.s, id)
 	}
 	return nil
 }
