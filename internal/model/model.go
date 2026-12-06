@@ -11,26 +11,30 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 )
 
 // Field is one mapped column.
 type Field struct {
-	Column  string
-	Index   []int // reflect field index path, through embedded structs
-	Type    reflect.Type
-	PK      bool
-	Version bool
+	Column     string
+	Index      []int // reflect field index path, through embedded structs
+	Type       reflect.Type
+	PK         bool
+	Version    bool
+	Unique     bool // memdb enforces it; Postgres enforces its own constraints
+	SoftDelete bool // a *time.Time set by Delete; rows where it is set are hidden
 }
 
 // Schema is the mapping of one struct type.
 type Schema struct {
-	Type    reflect.Type // the struct type
-	Table   string       // as returned by TableName or derived from the type name
-	Fields  []*Field     // in declaration order
-	PK      *Field       // nil if the struct has no pk column
-	Version *Field       // nil if the struct has no version column
-	byCol   map[string]*Field
+	Type       reflect.Type // the struct type
+	Table      string       // as returned by TableName or derived from the type name
+	Fields     []*Field     // in declaration order
+	PK         *Field       // nil if the struct has no pk column
+	Version    *Field       // nil if the struct has no version column
+	SoftDelete *Field       // nil if the struct has no soft_delete column
+	byCol      map[string]*Field
 }
 
 // Column returns the field mapped to column, or nil.
@@ -139,6 +143,10 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 				f.PK = true
 			case "version":
 				f.Version = true
+			case "unique":
+				f.Unique = true
+			case "soft_delete":
+				f.SoftDelete = true
 			default:
 				return fmt.Errorf("porm: %s.%s: unknown db tag option %q", t, sf.Name, o)
 			}
@@ -160,6 +168,15 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 				return fmt.Errorf("porm: %s has more than one version column", t)
 			}
 			s.Version = f
+		}
+		if f.SoftDelete {
+			if f.Type != reflect.TypeFor[*time.Time]() {
+				return fmt.Errorf("porm: %s: soft_delete column %q must be a *time.Time", t, name)
+			}
+			if s.SoftDelete != nil {
+				return fmt.Errorf("porm: %s has more than one soft_delete column", t)
+			}
+			s.SoftDelete = f
 		}
 		s.byCol[name] = f
 		s.Fields = append(s.Fields, f)

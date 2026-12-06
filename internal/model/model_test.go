@@ -70,7 +70,7 @@ type twoPK struct {
 	B string `db:"b,pk"`
 }
 type badOpt struct {
-	A string `db:"a,unique"`
+	A string `db:"a,indexed"`
 }
 type dupCol struct {
 	A string `db:"x"`
