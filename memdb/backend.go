@@ -88,7 +88,8 @@ func (b *backend[T]) Find(ctx context.Context, id any) (*T, error) {
 		if !ok || b.deleted(v.(T)) {
 			return model.NotFound(b.s, id)
 		}
-		c := v.(T)
+		stored := v.(T)
+		c := b.copyRow(&stored)
 		out = &c
 		return nil
 	})
@@ -104,7 +105,7 @@ func (b *backend[T]) Insert(ctx context.Context, m *T) error {
 		if err := b.checkUnique(m); err != nil {
 			return err
 		}
-		b.rows()[k] = *m
+		b.rows()[k] = b.copyRow(m)
 		return nil
 	})
 }
@@ -119,7 +120,7 @@ func (b *backend[T]) Update(ctx context.Context, m *T) error {
 		if err := b.checkUnique(m); err != nil {
 			return err
 		}
-		c := *m
+		c := b.copyRow(m)
 		if v := b.s.Version; v != nil {
 			cur := b.s.Value(reflect.ValueOf(m), v).Int()
 			s := stored.(T)
@@ -140,7 +141,7 @@ func (b *backend[T]) Upsert(ctx context.Context, m *T) (int64, error) {
 		if err := b.checkUnique(m); err != nil {
 			return err
 		}
-		c := *m
+		c := b.copyRow(m)
 		if v := b.s.Version; v != nil {
 			version = 1
 			if stored, ok := b.rows()[k]; ok {
@@ -243,7 +244,8 @@ func (b *backend[T]) matching(sp porm.Spec) ([]*T, error) {
 				return err
 			}
 			if ok && (sp.After == nil || b.afterCursor(row, sp)) {
-				out = append(out, &c)
+				cp := b.copyRow(&c)
+				out = append(out, &cp)
 			}
 		}
 		return nil
@@ -314,4 +316,66 @@ func (b *backend[T]) AddMessages(ctx context.Context, msgs []event.Message) erro
 		}
 		return nil
 	})
+}
+
+// copyRow returns a new T holding deep copies of m's mapped columns and
+// nothing else, as a round trip through a database would: unmapped and
+// unexported state (such as an aggregate's pending events) is dropped, and
+// the copy shares no slices, maps or pointers with m.
+func (b *backend[T]) copyRow(m *T) T {
+	var out T
+	src, dst := reflect.ValueOf(m).Elem(), reflect.ValueOf(&out).Elem()
+	for _, f := range b.s.Fields {
+		dst.FieldByIndex(f.Index).Set(deepCopy(src.FieldByIndex(f.Index)))
+	}
+	return out
+}
+
+// deepCopy copies v so the result shares no mutable memory with it.
+// Unexported struct fields are copied by value.
+func deepCopy(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
+		}
+		n := reflect.New(v.Type().Elem())
+		n.Elem().Set(deepCopy(v.Elem()))
+		return n
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		n := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			n.Index(i).Set(deepCopy(v.Index(i)))
+		}
+		return n
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		n := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for it := v.MapRange(); it.Next(); {
+			n.SetMapIndex(it.Key(), deepCopy(it.Value()))
+		}
+		return n
+	case reflect.Array:
+		n := reflect.New(v.Type()).Elem()
+		for i := range v.Len() {
+			n.Index(i).Set(deepCopy(v.Index(i)))
+		}
+		return n
+	case reflect.Struct:
+		n := reflect.New(v.Type()).Elem()
+		n.Set(v)
+		for i := range v.NumField() {
+			if n.Field(i).CanSet() {
+				n.Field(i).Set(deepCopy(v.Field(i)))
+			}
+		}
+		return n
+	default:
+		return v
+	}
 }

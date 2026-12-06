@@ -162,3 +162,54 @@ func TestMessagesAndClear(t *testing.T) {
 }
 
 func rootID(id string) ddd.Root { return ddd.Root{ID: id} }
+
+type isoRun struct {
+	ddd.Root
+	Lines []isoLine
+	Tags  map[string]string
+	Note  *string
+}
+
+type isoLine struct{ Paid string }
+
+type isoEvent struct{}
+
+func (isoEvent) EventName() string { return "iso.changed" }
+
+func TestRowsAreIsolated(t *testing.T) {
+	db := New()
+	repo := Repo[isoRun](db)
+	ctx := context.Background()
+	note := "n"
+	r := &isoRun{Lines: []isoLine{{}}, Tags: map[string]string{"a": "1"}, Note: &note}
+	r.ID = "run_1"
+	r.Record(isoEvent{})
+	if err := repo.Save(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	r.Lines[0].Paid, r.Tags["a"], *r.Note = "caller", "caller", "caller"
+
+	got, _ := repo.Find(ctx, "run_1")
+	if got.Lines[0].Paid != "" || got.Tags["a"] != "1" || *got.Note != "n" {
+		t.Fatalf("stored row shares memory with the saved value: %+v", got)
+	}
+	got.Lines[0].Paid = "unsaved"
+	again, _ := repo.Find(ctx, "run_1")
+	if again.Lines[0].Paid != "" {
+		t.Error("a found row shares memory with the store")
+	}
+	if len(got.Events()) != 0 {
+		t.Errorf("a found aggregate carries %d stale events", len(got.Events()))
+	}
+	if err := repo.Save(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(db.Messages()); n != 1 {
+		t.Errorf("outbox has %d messages; saving a found aggregate must not repeat old events", n)
+	}
+	all, _ := repo.Query().All(ctx)
+	all[0].Lines[0].Paid = "x"
+	if again, _ := repo.Find(ctx, "run_1"); again.Lines[0].Paid != "unsaved" {
+		t.Errorf("query results share memory with the store: %q", again.Lines[0].Paid)
+	}
+}
