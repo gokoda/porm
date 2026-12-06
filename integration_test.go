@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gokoda/core/gokoda"
 	"io"
 	"log/slog"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/testcontainers/testcontainers-go"
@@ -206,6 +208,12 @@ func (r *recorder) names() []string {
 	return out
 }
 
+func (r *recorder) messages() []event.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]event.Message(nil), r.got...)
+}
+
 func addN(t *testing.T, db *pg.DB, from, n int) {
 	t.Helper()
 	msgs := make([]event.Message, n)
@@ -365,5 +373,76 @@ func TestIntegrationRelayWakesOnNotify(t *testing.T) {
 	waitFor(t, "notified delivery", func() bool { return len(pub.names()) == 1 })
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("delivery took %v; the relay should wake on NOTIFY", d)
+	}
+}
+
+// A repository adapter as services write them: the domain's port,
+// implemented by embedding the injected *porm.Repo.
+type payRunPort interface {
+	Save(ctx context.Context, p *conformance.PayRun) error
+	Draft(ctx context.Context) ([]*conformance.PayRun, error)
+}
+
+type payRunAdapter struct{ *porm.Repo[conformance.PayRun] }
+
+func (r *payRunAdapter) Draft(ctx context.Context) ([]*conformance.PayRun, error) {
+	return r.Where("status = ?", "draft").All(ctx)
+}
+
+type usesPort struct {
+	PayRuns payRunPort
+	ready   chan struct{}
+}
+
+func (u *usesPort) Name() string                { return "uses-port" }
+func (u *usesPort) Start(context.Context) error { close(u.ready); return nil }
+func (u *usesPort) Stop(context.Context) error  { return nil }
+
+func TestIntegrationModule(t *testing.T) {
+	t.Setenv("POSTGRES_URL", pgURL)
+	t.Setenv("POSTGRES_SCHEMA", "module_test")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	migrations := fstest.MapFS{"00001_init.sql": {Data: []byte("-- +goose Up\n" + conformance.Schema + "\n" + porm.OutboxSQL + "\n")}}
+	pub := &recorder{}
+	u := &usesPort{ready: make(chan struct{})}
+	svc := gokoda.New("payroll").
+		Modules(
+			pg.Module(pg.WithMigrations(migrations)),
+			porm.Module(porm.WithRepo[conformance.PayRun](), porm.WithRelay(porm.WithInterval(50*time.Millisecond))),
+		).
+		Bind(func(b *gokoda.Binder) {
+			gokoda.Supply[event.Publisher](b, pub)
+			gokoda.Bind[payRunPort](b, &payRunAdapter{})
+			b.Use(u)
+		})
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	select {
+	case <-u.ready:
+	case err := <-done:
+		t.Fatalf("service stopped: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("service did not start")
+	}
+	p := conformance.NewPayRun("run_m", "draft", 10)
+	_ = p.Approve("ada")
+	p.SetStatus("draft")
+	if err := u.PayRuns.Save(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if drafts, err := u.PayRuns.Draft(ctx); err != nil || len(drafts) != 1 {
+		t.Errorf("Draft = %v, %v", drafts, err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(pub.messages()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := pub.messages(); len(got) != 1 || got[0].Name != "payrun.approved" {
+		t.Errorf("relayed = %+v", got)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
