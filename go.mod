@@ -3,9 +3,9 @@ module github.com/gokoda/porm
 go 1.26.5
 
 require (
-	github.com/gokoda/core v0.0.0-20261206132352-990e94a360d1
+	github.com/gokoda/core v0.0.0-20261206170652-163e42eccc72
 	github.com/gokoda/ids v0.0.0-20261206124321-e66aeb02a279
-	github.com/gokoda/plug/pg v0.0.0-20261206145050-4c12fe2f04a2
+	github.com/gokoda/plug/pg v0.0.0-20261206175616-c1a7d640f1f4
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/testcontainers/testcontainers-go v0.45.0
 	go.opentelemetry.io/otel v1.48.0
