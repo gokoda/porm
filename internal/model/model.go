@@ -1,0 +1,296 @@
+// Package model maps Go structs to tables for porm and porm/memdb: column
+// names from `db` tags, the primary key and version columns, table names,
+// ORDER BY parsing and pagination cursors.
+package model
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"sync"
+	"unicode"
+)
+
+// Field is one mapped column.
+type Field struct {
+	Column  string
+	Index   []int // reflect field index path, through embedded structs
+	Type    reflect.Type
+	PK      bool
+	Version bool
+}
+
+// Schema is the mapping of one struct type.
+type Schema struct {
+	Type    reflect.Type // the struct type
+	Table   string       // as returned by TableName or derived from the type name
+	Fields  []*Field     // in declaration order
+	PK      *Field       // nil if the struct has no pk column
+	Version *Field       // nil if the struct has no version column
+	byCol   map[string]*Field
+}
+
+// Column returns the field mapped to column, or nil.
+func (s *Schema) Column(name string) *Field { return s.byCol[name] }
+
+// Columns returns every column name in declaration order.
+func (s *Schema) Columns() []string {
+	out := make([]string, len(s.Fields))
+	for i, f := range s.Fields {
+		out[i] = f.Column
+	}
+	return out
+}
+
+// Value returns the value of f in the struct pointed to by ptr.
+func (s *Schema) Value(ptr reflect.Value, f *Field) reflect.Value {
+	return ptr.Elem().FieldByIndex(f.Index)
+}
+
+// Addr returns a pointer to f in the struct pointed to by ptr, for scanning.
+func (s *Schema) Addr(ptr reflect.Value, f *Field) any {
+	return ptr.Elem().FieldByIndex(f.Index).Addr().Interface()
+}
+
+// TableNamer lets a model choose its table name.
+type TableNamer interface{ TableName() string }
+
+var cache sync.Map // reflect.Type → *Schema or error
+
+// Of returns the schema of struct type T. requirePK makes a struct without a
+// pk column an error (repositories need one; Raw doesn't).
+func Of[T any](requirePK bool) (*Schema, error) {
+	return OfType(reflect.TypeFor[T](), requirePK)
+}
+
+// OfType is Of for a reflect.Type.
+func OfType(t reflect.Type, requirePK bool) (*Schema, error) {
+	var s *Schema
+	if v, ok := cache.Load(t); ok {
+		if err, isErr := v.(error); isErr {
+			return nil, err
+		}
+		s = v.(*Schema)
+	} else {
+		var err error
+		s, err = build(t)
+		if err != nil {
+			cache.Store(t, err)
+			return nil, err
+		}
+		cache.Store(t, s)
+	}
+	if requirePK && s.PK == nil {
+		return nil, fmt.Errorf("porm: %s has no primary key; tag one field `db:\"…,pk\"` or embed ddd.Root", t)
+	}
+	return s, nil
+}
+
+func build(t reflect.Type) (*Schema, error) {
+	if t.Kind() != reflect.Struct {
+		return nil, fmt.Errorf("porm: %s is not a struct", t)
+	}
+	s := &Schema{Type: t, byCol: map[string]*Field{}}
+	if err := walk(t, nil, s); err != nil {
+		return nil, err
+	}
+	if len(s.Fields) == 0 {
+		return nil, fmt.Errorf("porm: %s has no mapped fields", t)
+	}
+	s.Table = tableName(t)
+	return s, nil
+}
+
+func walk(t reflect.Type, index []int, s *Schema) error {
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		tag, tagged := sf.Tag.Lookup("db")
+		if tag == "-" {
+			continue
+		}
+		idx := append(append([]int(nil), index...), i)
+		if sf.Anonymous && !tagged {
+			ft := sf.Type
+			if ft.Kind() == reflect.Pointer {
+				return fmt.Errorf("porm: %s embeds *%s; embed the struct by value", t, ft.Elem())
+			}
+			if ft.Kind() == reflect.Struct {
+				if err := walk(ft, idx, s); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if !sf.IsExported() {
+			continue
+		}
+		name, opts, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = Snake(sf.Name)
+		}
+		f := &Field{Column: name, Index: idx, Type: sf.Type}
+		for _, o := range strings.Split(opts, ",") {
+			switch strings.TrimSpace(o) {
+			case "":
+			case "pk":
+				f.PK = true
+			case "version":
+				f.Version = true
+			default:
+				return fmt.Errorf("porm: %s.%s: unknown db tag option %q", t, sf.Name, o)
+			}
+		}
+		if _, dup := s.byCol[name]; dup {
+			return fmt.Errorf("porm: %s maps column %q twice", t, name)
+		}
+		if f.PK {
+			if s.PK != nil {
+				return fmt.Errorf("porm: %s has more than one pk column; composite keys are not supported", t)
+			}
+			s.PK = f
+		}
+		if f.Version {
+			if k := f.Type.Kind(); k < reflect.Int || k > reflect.Int64 {
+				return fmt.Errorf("porm: %s: version column %q must be an integer", t, name)
+			}
+			if s.Version != nil {
+				return fmt.Errorf("porm: %s has more than one version column", t)
+			}
+			s.Version = f
+		}
+		s.byCol[name] = f
+		s.Fields = append(s.Fields, f)
+	}
+	return nil
+}
+
+func tableName(t reflect.Type) string {
+	if n, ok := reflect.New(t).Interface().(TableNamer); ok {
+		return n.TableName()
+	}
+	if n, ok := reflect.Zero(t).Interface().(TableNamer); ok {
+		return n.TableName()
+	}
+	return Plural(Snake(t.Name()))
+}
+
+// Snake converts a Go name to snake_case: PayRunID → pay_run_id.
+func Snake(name string) string {
+	rs := []rune(name)
+	var b strings.Builder
+	for i, r := range rs {
+		if unicode.IsUpper(r) {
+			prevLower := i > 0 && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1]))
+			nextLower := i > 0 && i+1 < len(rs) && unicode.IsLower(rs[i+1]) && unicode.IsUpper(rs[i-1])
+			if prevLower || nextLower {
+				b.WriteByte('_')
+			}
+			b.WriteRune(unicode.ToLower(r))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// Plural returns a simple English plural of a snake_case name: pay_run →
+// pay_runs, category → categories, status → statuses.
+func Plural(s string) string {
+	switch {
+	case strings.HasSuffix(s, "s"), strings.HasSuffix(s, "x"), strings.HasSuffix(s, "z"),
+		strings.HasSuffix(s, "ch"), strings.HasSuffix(s, "sh"):
+		return s + "es"
+	case strings.HasSuffix(s, "y") && len(s) > 1 && !strings.ContainsRune("aeiou", rune(s[len(s)-2])):
+		return s[:len(s)-1] + "ies"
+	default:
+		return s + "s"
+	}
+}
+
+// OrderBy is one ORDER BY term.
+type OrderBy struct {
+	Field *Field
+	Desc  bool
+}
+
+// ParseOrder parses "created_at DESC, id" into terms. Only mapped column
+// names and ASC/DESC are accepted, which keeps ORDER BY free of injected SQL.
+func ParseOrder(s *Schema, order string) ([]OrderBy, error) {
+	var out []OrderBy
+	for term := range strings.SplitSeq(order, ",") {
+		parts := strings.Fields(term)
+		if len(parts) == 0 {
+			continue
+		}
+		if len(parts) > 2 {
+			return nil, fmt.Errorf("porm: order %q: want \"column [ASC|DESC]\"", strings.TrimSpace(term))
+		}
+		f := s.Column(parts[0])
+		if f == nil {
+			return nil, fmt.Errorf("porm: order: %s has no column %q", s.Table, parts[0])
+		}
+		desc := false
+		if len(parts) == 2 {
+			switch strings.ToUpper(parts[1]) {
+			case "ASC":
+			case "DESC":
+				desc = true
+			default:
+				return nil, fmt.Errorf("porm: order %q: want ASC or DESC", strings.TrimSpace(term))
+			}
+		}
+		out = append(out, OrderBy{Field: f, Desc: desc})
+	}
+	return out, nil
+}
+
+// WithPK appends the primary key to order (ascending) unless it is already
+// there, so the order is total, as keyset pagination needs.
+func WithPK(s *Schema, order []OrderBy) []OrderBy {
+	for _, o := range order {
+		if o.Field.PK {
+			return order
+		}
+	}
+	return append(append([]OrderBy(nil), order...), OrderBy{Field: s.PK})
+}
+
+// ErrBadCursor is returned for a cursor that can't be decoded.
+var ErrBadCursor = errors.New("porm: invalid cursor")
+
+// EncodeCursor encodes the order-column values of the last row of a page.
+func EncodeCursor(s *Schema, order []OrderBy, ptr reflect.Value) (string, error) {
+	vals := make([]any, len(order))
+	for i, o := range order {
+		vals[i] = s.Value(ptr, o.Field).Interface()
+	}
+	b, err := json.Marshal(vals)
+	if err != nil {
+		return "", fmt.Errorf("porm: encode cursor: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// DecodeCursor decodes a cursor into typed values, one per order term.
+func DecodeCursor(order []OrderBy, cursor string) ([]any, error) {
+	b, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, ErrBadCursor
+	}
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil || len(raw) != len(order) {
+		return nil, ErrBadCursor
+	}
+	out := make([]any, len(order))
+	for i, o := range order {
+		v := reflect.New(o.Field.Type)
+		if err := json.Unmarshal(raw[i], v.Interface()); err != nil {
+			return nil, ErrBadCursor
+		}
+		out[i] = v.Elem().Interface()
+	}
+	return out, nil
+}
