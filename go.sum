@@ -47,8 +47,8 @@ github.com/gokoda/core v0.0.0-20261206132352-990e94a360d1 h1:9QQ9D6kwj1FiWz+IgxG
 github.com/gokoda/core v0.0.0-20261206132352-990e94a360d1/go.mod h1:ZsZZylG+RdF1m8miFPloyXQHvmoNHWbyTBzua/+NVtE=
 github.com/gokoda/ids v0.0.0-20261206124321-e66aeb02a279 h1:wkGzJo3SFyJ25PtKTpZUzRL4gjv7F4UQzo7E00sIcM4=
 github.com/gokoda/ids v0.0.0-20261206124321-e66aeb02a279/go.mod h1:yW+Bijnnb13o4eVE9yUTsH+mbq3f8wo6qeO5gezYVwc=
-github.com/gokoda/plug/pg v0.0.0-20261206143933-9fab2bb4bbb5 h1:n5mVbwtEjXW+w34q6btcfatgf8n5LUr6lAkeABu2ld4=
-github.com/gokoda/plug/pg v0.0.0-20261206143933-9fab2bb4bbb5/go.mod h1:Qv2PYGj7iEJaN7gkTNvLjPmVrNn49BAMZNG1qFR3zPo=
+github.com/gokoda/plug/pg v0.0.0-20261206145050-4c12fe2f04a2 h1:Jy9W4p6l+zLq+Rk1oHukWW3y+2gv3u1YQ4XNzFFPefE=
+github.com/gokoda/plug/pg v0.0.0-20261206145050-4c12fe2f04a2/go.mod h1:emaHZ1VCZQTOmd4/REWUkGp5ielhgXrtbsx2aKXIc/I=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
