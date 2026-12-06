@@ -18,14 +18,26 @@ import (
 	"github.com/gokoda/porm"
 )
 
-// PayRun is a versioned aggregate.
+// PayRun is a versioned aggregate whose state is private, as aggregates'
+// should be: porm maps the unexported fields without any conversion code.
 type PayRun struct {
 	ddd.Root
-	Status    string    `db:"status"`
-	Amount    int64     `db:"amount"`
-	Note      *string   `db:"note"`
-	CreatedAt time.Time `db:"created_at"`
+	status    string
+	amount    int64
+	note      *string
+	createdAt time.Time
 }
+
+// NewPayRun returns a draft pay run, for tests outside this package.
+func NewPayRun(id, status string, amount int64) *PayRun {
+	return &PayRun{Root: ddd.NewRoot(id), status: status, amount: amount, createdAt: time.Now().UTC()}
+}
+
+// Status returns the pay run's status.
+func (p *PayRun) Status() string { return p.status }
+
+// SetStatus changes the status without any rule, for tests.
+func (p *PayRun) SetStatus(s string) { p.status = s }
 
 // PayRunApproved is recorded by Approve.
 type PayRunApproved struct {
@@ -36,10 +48,10 @@ func (PayRunApproved) EventName() string { return "payrun.approved" }
 
 // Approve moves a draft pay run to approved and records an event.
 func (p *PayRun) Approve(by string) error {
-	if p.Status != "draft" {
+	if p.status != "draft" {
 		return errs.Precondition("only draft pay runs can be approved")
 	}
-	p.Status = "approved"
+	p.status = "approved"
 	p.Record(PayRunApproved{By: by})
 	return nil
 }
@@ -60,8 +72,11 @@ type Account struct {
 // Schema is the DDL the Postgres run needs.
 const Schema = `
 CREATE TABLE pay_runs (
-    id         text COLLATE "C" PRIMARY KEY,
-    version    bigint NOT NULL,
+    id          text COLLATE "C" PRIMARY KEY,
+    version     bigint NOT NULL,
+    create_time timestamptz NOT NULL,
+    update_time timestamptz NOT NULL,
+    delete_time timestamptz,
     status     text NOT NULL,
     amount     bigint NOT NULL,
     note       text,
@@ -105,6 +120,8 @@ func Run(t *testing.T, newEnv func(t *testing.T) Env) {
 		"Batch":            testBatch,
 		"NestedTx":         testNestedTx,
 		"EventTrace":       testEventTrace,
+		"Timestamps":       testTimestamps,
+		"AggregateDelete":  testAggregateSoftDelete,
 	}
 	for name, fn := range tests {
 		t.Run(name, func(t *testing.T) { fn(t, newEnv(t)) })
@@ -114,7 +131,7 @@ func Run(t *testing.T, newEnv func(t *testing.T) Env) {
 var base = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 
 func run(id string, status string, amount int64, minutes int) *PayRun {
-	return &PayRun{Root: ddd.Root{ID: id}, Status: status, Amount: amount, CreatedAt: base.Add(time.Duration(minutes) * time.Minute)}
+	return &PayRun{Root: ddd.NewRoot(id), status: status, amount: amount, createdAt: base.Add(time.Duration(minutes) * time.Minute)}
 }
 
 func wantKind(t *testing.T, err error, kind errs.Kind, what string) {
@@ -130,20 +147,20 @@ func testInsertFind(t *testing.T, e Env) {
 	if err := e.PayRuns.Insert(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Version != 1 {
-		t.Errorf("version after insert = %d, want 1", p.Version)
+	if p.Version() != 1 {
+		t.Errorf("version after insert = %d, want 1", p.Version())
 	}
 	got, err := e.PayRuns.Find(ctx, "run_1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != "run_1" || got.Version != 1 || got.Amount != 100 || got.Note != nil || !got.CreatedAt.Equal(p.CreatedAt) {
+	if got.ID() != "run_1" || got.Version() != 1 || got.amount != 100 || got.note != nil || !got.createdAt.Equal(p.createdAt) {
 		t.Errorf("found %+v", got)
 	}
 	dup := run("run_1", "draft", 1, 0)
 	wantKind(t, e.PayRuns.Insert(ctx, dup), errs.KindConflict, "duplicate insert")
-	if dup.Version != 0 {
-		t.Errorf("failed insert should restore the version, got %d", dup.Version)
+	if dup.Version() != 0 {
+		t.Errorf("failed insert should restore the version, got %d", dup.Version())
 	}
 	_, err = e.PayRuns.Find(ctx, "run_missing")
 	wantKind(t, err, errs.KindNotFound, "find missing")
@@ -161,23 +178,23 @@ func testUpdate(t *testing.T, e Env) {
 	stale, _ := e.PayRuns.Find(ctx, "run_1")
 
 	note := "first"
-	p.Note, p.Amount = &note, 150
+	p.note, p.amount = &note, 150
 	if err := e.PayRuns.Update(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Version != 2 {
-		t.Errorf("version after update = %d, want 2", p.Version)
+	if p.Version() != 2 {
+		t.Errorf("version after update = %d, want 2", p.Version())
 	}
 	got, _ := e.PayRuns.Find(ctx, "run_1")
-	if got.Version != 2 || got.Amount != 150 || got.Note == nil || *got.Note != "first" {
+	if got.Version() != 2 || got.amount != 150 || got.note == nil || *got.note != "first" {
 		t.Errorf("after update: %+v", got)
 	}
 
-	stale.Amount = 1
+	stale.amount = 1
 	err := e.PayRuns.Update(ctx, stale)
 	wantKind(t, err, errs.KindConflict, "stale update")
-	if errs.Code(err) != "version_conflict" || stale.Version != 1 {
-		t.Errorf("code = %s, stale version = %d", errs.Code(err), stale.Version)
+	if errs.Code(err) != "version_conflict" || stale.Version() != 1 {
+		t.Errorf("code = %s, stale version = %d", errs.Code(err), stale.Version())
 	}
 	wantKind(t, e.PayRuns.Update(ctx, run("run_missing", "draft", 1, 0)), errs.KindNotFound, "update missing")
 
@@ -196,14 +213,14 @@ func testUpdate(t *testing.T, e Env) {
 func testUpsert(t *testing.T, e Env) {
 	ctx := context.Background()
 	p := run("run_1", "draft", 100, 0)
-	if err := e.PayRuns.Upsert(ctx, p); err != nil || p.Version != 1 {
-		t.Fatalf("upsert new: v%d, %v", p.Version, err)
+	if err := e.PayRuns.Upsert(ctx, p); err != nil || p.Version() != 1 {
+		t.Fatalf("upsert new: v%d, %v", p.Version(), err)
 	}
 	other := run("run_1", "approved", 200, 0) // no version check
-	if err := e.PayRuns.Upsert(ctx, other); err != nil || other.Version != 2 {
-		t.Fatalf("upsert existing: v%d, %v", other.Version, err)
+	if err := e.PayRuns.Upsert(ctx, other); err != nil || other.Version() != 2 {
+		t.Fatalf("upsert existing: v%d, %v", other.Version(), err)
 	}
-	if got, _ := e.PayRuns.Find(ctx, "run_1"); got.Status != "approved" || got.Version != 2 {
+	if got, _ := e.PayRuns.Find(ctx, "run_1"); got.status != "approved" || got.Version() != 2 {
 		t.Errorf("after upsert: %+v", got)
 	}
 	if err := e.Employees.Upsert(ctx, &Employee{ID: "emp_1", Name: "A"}); err != nil {
@@ -234,8 +251,8 @@ func testSave(t *testing.T, e Env) {
 	if err := e.PayRuns.Save(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Version != 1 {
-		t.Errorf("save new: version %d", p.Version)
+	if p.Version() != 1 {
+		t.Errorf("save new: version %d", p.Version())
 	}
 	if err := p.Approve("ada"); err != nil {
 		t.Fatal(err)
@@ -243,8 +260,8 @@ func testSave(t *testing.T, e Env) {
 	if err := e.PayRuns.Save(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Version != 2 || len(p.Events()) != 0 {
-		t.Errorf("after save: version %d, %d events left", p.Version, len(p.Events()))
+	if p.Version() != 2 || len(p.Events()) != 0 {
+		t.Errorf("after save: version %d, %d events left", p.Version(), len(p.Events()))
 	}
 	msgs := e.Messages(t)
 	if len(msgs) != 1 {
@@ -264,14 +281,14 @@ func testSaveFailureKeepsState(t *testing.T, e Env) {
 	p := run("run_1", "draft", 100, 0)
 	_ = e.PayRuns.Save(ctx, p)
 	other, _ := e.PayRuns.Find(ctx, "run_1")
-	other.Amount = 5
+	other.amount = 5
 	_ = e.PayRuns.Save(ctx, other) // bumps the stored version
 
 	_ = p.Approve("ada")
 	err := e.PayRuns.Save(ctx, p)
 	wantKind(t, err, errs.KindConflict, "save with stale version")
-	if p.Version != 1 || len(p.Events()) != 1 {
-		t.Errorf("failed save changed the aggregate: version %d, %d events", p.Version, len(p.Events()))
+	if p.Version() != 1 || len(p.Events()) != 1 {
+		t.Errorf("failed save changed the aggregate: version %d, %d events", p.Version(), len(p.Events()))
 	}
 	if n := len(e.Messages(t)); n != 0 {
 		t.Errorf("failed save wrote %d messages", n)
@@ -333,7 +350,7 @@ func seed(t *testing.T, e Env) {
 		run("run_f", "approved", 50, 0),
 		run("run_g", "draft", 700, 4),
 	}
-	rows[1].Note = &note
+	rows[1].note = &note
 	for _, r := range rows {
 		if err := e.PayRuns.Insert(ctx, r); err != nil {
 			t.Fatal(err)
@@ -344,7 +361,7 @@ func seed(t *testing.T, e Env) {
 func idsOf(rows []*PayRun) string {
 	s := ""
 	for _, r := range rows {
-		s += r.ID[4:]
+		s += r.ID()[4:]
 	}
 	return s
 }
@@ -378,7 +395,7 @@ func testFirstCountExists(t *testing.T, e Env) {
 	seed(t, e)
 	ctx := context.Background()
 	first, err := e.PayRuns.Where("status = ?", "approved").Order("amount").First(ctx)
-	if err != nil || first.ID != "run_f" {
+	if err != nil || first.ID() != "run_f" {
 		t.Fatalf("First = %v, %v", first, err)
 	}
 	_, err = e.PayRuns.Where("status = ?", "void").First(ctx)
@@ -517,8 +534,8 @@ func testBatch(t *testing.T, e Env) {
 	if err := e.PayRuns.SaveAll(ctx, a, b); err != nil {
 		t.Fatal(err)
 	}
-	if a.Version != 1 || b.Version != 1 || len(a.Events()) != 0 || len(e.Messages(t)) != 1 {
-		t.Errorf("SaveAll: versions %d/%d, %d events left, %d messages", a.Version, b.Version, len(a.Events()), len(e.Messages(t)))
+	if a.Version() != 1 || b.Version() != 1 || len(a.Events()) != 0 || len(e.Messages(t)) != 1 {
+		t.Errorf("SaveAll: versions %d/%d, %d events left, %d messages", a.Version(), b.Version(), len(a.Events()), len(e.Messages(t)))
 	}
 
 	c, dup := run("run_c", "draft", 3, 0), run("run_a", "draft", 4, 0)
@@ -527,8 +544,8 @@ func testBatch(t *testing.T, e Env) {
 	if _, err := e.PayRuns.Find(ctx, "run_c"); !errs.Is(err, errs.KindNotFound) {
 		t.Error("SaveAll must be all or nothing")
 	}
-	if c.Version != 0 {
-		t.Errorf("failed SaveAll should restore versions, got %d", c.Version)
+	if c.Version() != 0 {
+		t.Errorf("failed SaveAll should restore versions, got %d", c.Version())
 	}
 
 	bulk := make([]*Employee, 250)
@@ -545,12 +562,12 @@ func testBatch(t *testing.T, e Env) {
 		t.Error("InsertAll with nothing should be a no-op")
 	}
 	vs := []*PayRun{run("run_x", "draft", 1, 0), run("run_y", "draft", 1, 0)}
-	if err := e.PayRuns.InsertAll(ctx, vs...); err != nil || vs[0].Version != 1 {
-		t.Errorf("InsertAll versioned: %v, v%d", err, vs[0].Version)
+	if err := e.PayRuns.InsertAll(ctx, vs...); err != nil || vs[0].Version() != 1 {
+		t.Errorf("InsertAll versioned: %v, v%d", err, vs[0].Version())
 	}
 	clash := []*PayRun{run("run_z", "draft", 1, 0), run("run_x", "draft", 1, 0)}
 	wantKind(t, e.PayRuns.InsertAll(ctx, clash...), errs.KindConflict, "InsertAll duplicate")
-	if clash[0].Version != 0 {
+	if clash[0].Version() != 0 {
 		t.Error("failed InsertAll should restore versions")
 	}
 }
@@ -597,5 +614,77 @@ func testEventTrace(t *testing.T, e Env) {
 	if !strings.HasPrefix(m.ID, "evt_") || m.Headers[event.HeaderRequestID] != "req_trace" || m.Headers[event.HeaderCausationID] != "evt_cause" ||
 		m.Headers[event.HeaderAggregateType] != "PayRun" || m.Headers[event.HeaderAggregateVersion] != "2" {
 		t.Errorf("message = %+v", m)
+	}
+}
+
+func testTimestamps(t *testing.T, e Env) {
+	ctx := context.Background()
+	p := NewPayRun("run_t", "draft", 1)
+	created := p.CreateTime()
+	if err := e.PayRuns.Save(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if !p.CreateTime().Equal(created.Truncate(time.Microsecond)) || p.UpdateTime().Before(p.CreateTime()) {
+		t.Errorf("after insert: created %v (was %v), updated %v", p.CreateTime(), created, p.UpdateTime())
+	}
+	got, _ := e.PayRuns.Find(ctx, "run_t")
+	if !got.CreateTime().Equal(p.CreateTime()) || !got.UpdateTime().Equal(p.UpdateTime()) {
+		t.Errorf("stored times = %v / %v, want %v / %v", got.CreateTime(), got.UpdateTime(), p.CreateTime(), p.UpdateTime())
+	}
+	inserted := got.UpdateTime()
+	time.Sleep(2 * time.Millisecond)
+	_ = got.Approve("ada")
+	if err := e.PayRuns.Save(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := e.PayRuns.Find(ctx, "run_t")
+	if !again.UpdateTime().After(inserted) || !again.CreateTime().Equal(p.CreateTime()) {
+		t.Errorf("after update: created %v, updated %v (was %v)", again.CreateTime(), again.UpdateTime(), inserted)
+	}
+
+	stale, _ := e.PayRuns.Find(ctx, "run_t")
+	stale.SetStatus("x")
+	before := stale.UpdateTime()
+	_ = e.PayRuns.Save(ctx, again) // makes stale stale
+	if err := e.PayRuns.Save(ctx, stale); !errs.Is(err, errs.KindConflict) || !stale.UpdateTime().Equal(before) {
+		t.Errorf("a failed save must restore the update time: %v, %v vs %v", err, stale.UpdateTime(), before)
+	}
+}
+
+func testAggregateSoftDelete(t *testing.T, e Env) {
+	ctx := context.Background()
+	p := NewPayRun("run_d", "draft", 1)
+	_ = e.PayRuns.Save(ctx, p)
+	p.SoftDelete(time.Now())
+	if err := e.PayRuns.Save(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.PayRuns.Find(ctx, "run_d")
+	wantKind(t, err, errs.KindNotFound, "find after the aggregate soft-deleted itself")
+	if n, _ := e.PayRuns.Query().Count(ctx); n != 0 {
+		t.Errorf("count = %d, deleted rows are hidden", n)
+	}
+	all, _ := e.PayRuns.Query().WithDeleted().All(ctx)
+	if len(all) != 1 || !all[0].IsDeleted() {
+		t.Fatalf("WithDeleted = %+v", all)
+	}
+	if err := e.PayRuns.Restore(ctx, "run_d"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.PayRuns.Find(ctx, "run_d")
+	if err != nil || got.IsDeleted() {
+		t.Errorf("after Restore: %v, %v", got, err)
+	}
+	if err := e.PayRuns.Delete(ctx, "run_d"); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := e.PayRuns.Query().WithDeleted().All(ctx); len(all) != 1 {
+		t.Error("Delete on an aggregate is soft")
+	}
+	if err := e.PayRuns.Purge(ctx, "run_d"); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := e.PayRuns.Query().WithDeleted().All(ctx); len(all) != 0 {
+		t.Error("Purge removes the row")
 	}
 }

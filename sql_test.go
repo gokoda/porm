@@ -64,8 +64,8 @@ func TestSelectSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `SELECT "id", "version", "status", "created_at" FROM "pay_runs"` +
-		` WHERE (status = $1) AND (created_at > $2)` +
+	want := `SELECT "id", "version", "create_time", "update_time", "delete_time", "status", "created_at" FROM "pay_runs"` +
+		` WHERE (status = $1) AND (created_at > $2) AND "delete_time" IS NULL` +
 		` AND (("created_at" < $3) OR ("created_at" = $3 AND "id" > $4))` +
 		` ORDER BY "created_at" DESC, "id" LIMIT 51`
 	if sql != want {
@@ -76,11 +76,11 @@ func TestSelectSQL(t *testing.T) {
 	}
 
 	count, cargs, err := selectSQL(s, Spec{Where: sp.Where[:1]}, true)
-	if err != nil || count != `SELECT count(*) FROM "pay_runs" WHERE (status = $1)` || len(cargs) != 1 {
+	if err != nil || count != `SELECT count(*) FROM "pay_runs" WHERE (status = $1) AND "delete_time" IS NULL` || len(cargs) != 1 {
 		t.Errorf("count = %s, %v, %v", count, cargs, err)
 	}
 	bare, _, _ := selectSQL(s, Spec{}, false)
-	if bare != `SELECT "id", "version", "status", "created_at" FROM "pay_runs"` {
+	if bare != `SELECT "id", "version", "create_time", "update_time", "delete_time", "status", "created_at" FROM "pay_runs" WHERE "delete_time" IS NULL` {
 		t.Errorf("bare = %s", bare)
 	}
 	if _, _, err := selectSQL(s, Spec{Where: []Cond{{SQL: "a = ?"}}}, false); err == nil {

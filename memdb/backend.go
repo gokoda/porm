@@ -326,7 +326,7 @@ func (b *backend[T]) copyRow(m *T) T {
 	var out T
 	src, dst := reflect.ValueOf(m).Elem(), reflect.ValueOf(&out).Elem()
 	for _, f := range b.s.Fields {
-		dst.FieldByIndex(f.Index).Set(deepCopy(src.FieldByIndex(f.Index)))
+		model.FieldAt(dst, f.Index).Set(deepCopy(model.FieldAt(src, f.Index)))
 	}
 	return out
 }

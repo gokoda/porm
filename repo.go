@@ -4,8 +4,8 @@
 // queries with bound parameters only.
 //
 //	type PayRun struct {
-//		ddd.Root                       // id (pk) and version
-//		Status string `db:"status"`
+//		ddd.Root      // id, version, create/update/delete times
+//		status string // private fields map too: column "status"
 //	}
 //
 //	payruns := porm.NewRepo[PayRun](db)
@@ -17,13 +17,17 @@
 // with the context inside Tx joins the transaction. For unit tests,
 // porm/memdb returns the same *Repo backed by memory.
 //
-// Mapping: `db:"column"` names a column, `db:"column,pk"` marks the primary
-// key, `db:"column,version"` the optimistic-lock version,
-// `db:"column,soft_delete"` a *time.Time that Delete sets instead of
-// removing the row, `db:"column,unique"` a unique column (enforced by
-// memdb; declare the constraint in your migration for Postgres), and
-// `db:"-"` skips a field. Untagged exported fields map to their snake_case names, and
-// embedded structs (such as ddd.Root) are flattened. The table is the
+// Mapping is automatic: every field, exported or not, maps to the
+// snake_case of its name (financialAccountID → financial_account_id), so
+// aggregates keep their state private and need no conversion code.
+// Functions, channels and sync primitives are skipped, and embedded structs
+// (such as ddd.Root) are flattened. Tags refine it: `db:"column"` renames a
+// column, `db:"column,pk"` marks the primary key, `db:"column,version"` the
+// optimistic-lock version, `db:"column,created"` and `db:"column,updated"`
+// times porm stamps on insert and on every write, `db:"column,soft_delete"`
+// a *time.Time that Delete sets instead of removing the row,
+// `db:"column,unique"` a unique column (enforced by memdb; declare the
+// constraint in your migration for Postgres), and `db:"-"` skips a field. The table is the
 // result of a TableName() string method, or the snake_case plural of the
 // type name (PayRun → pay_runs).
 //
@@ -36,6 +40,7 @@ package porm
 import (
 	"context"
 	"reflect"
+	"time"
 
 	"github.com/gokoda/core/ddd"
 	"github.com/gokoda/core/errs"
@@ -142,10 +147,12 @@ func (r *Repo[T]) Insert(ctx context.Context, m *T) error {
 	if ok {
 		r.setVersion(m, 1)
 	}
+	undo := r.stamp(m, true)
 	if err := r.b.Insert(ctx, m); err != nil {
 		if ok {
 			r.setVersion(m, old)
 		}
+		undo()
 		return err
 	}
 	return nil
@@ -156,7 +163,9 @@ func (r *Repo[T]) Insert(ctx context.Context, m *T) error {
 // increments m's version; otherwise it returns an errs.KindConflict error
 // with code "version_conflict". A missing row is errs.KindNotFound.
 func (r *Repo[T]) Update(ctx context.Context, m *T) error {
+	undo := r.stamp(m, false)
 	if err := r.b.Update(ctx, m); err != nil {
+		undo()
 		return err
 	}
 	if v, ok := r.version(m); ok {
@@ -168,8 +177,10 @@ func (r *Repo[T]) Update(ctx context.Context, m *T) error {
 // Upsert inserts m, or overwrites the row with the same primary key without
 // a version check. m's version is set to the stored version.
 func (r *Repo[T]) Upsert(ctx context.Context, m *T) error {
+	undo := r.stamp(m, true)
 	v, err := r.b.Upsert(ctx, m)
 	if err != nil {
+		undo()
 		return err
 	}
 	if _, ok := r.version(m); ok {
@@ -279,17 +290,20 @@ func (r *Repo[T]) InsertAll(ctx context.Context, ms ...*T) error {
 		return nil
 	}
 	before := make([]int64, len(ms))
+	undos := make([]func(), len(ms))
 	for i, m := range ms {
 		if old, ok := r.version(m); ok {
 			before[i] = old
 			r.setVersion(m, 1)
 		}
+		undos[i] = r.stamp(m, true)
 	}
 	if err := r.b.InsertAll(ctx, ms); err != nil {
-		if r.s.Version != nil {
-			for i, m := range ms {
+		for i, m := range ms {
+			if r.s.Version != nil {
 				r.setVersion(m, before[i])
 			}
+			undos[i]()
 		}
 		return err
 	}
@@ -315,6 +329,43 @@ func (r *Repo[T]) Order(order string) *Query[T] { return r.Query().Order(order) 
 
 // Limit starts a query with a limit; see Query.Limit.
 func (r *Repo[T]) Limit(n int) *Query[T] { return r.Query().Limit(n) }
+
+// stamp sets the updated column to now and, when inserting, the created
+// column to now if it is zero (otherwise to its own value at the
+// microsecond precision Postgres keeps). The returned function restores both, for a write
+// that fails.
+func (r *Repo[T]) stamp(m *T, insert bool) (undo func()) {
+	ptr := reflect.ValueOf(m)
+	var fields []*model.Field
+	if r.s.Updated != nil {
+		fields = append(fields, r.s.Updated)
+	}
+	if insert && r.s.Created != nil {
+		fields = append(fields, r.s.Created)
+	}
+	if len(fields) == 0 {
+		return func() {}
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond) // Postgres keeps microseconds
+	old := make([]reflect.Value, len(fields))
+	for i, f := range fields {
+		v := r.s.Value(ptr, f)
+		old[i] = reflect.ValueOf(v.Interface())
+		at := now
+		if f == r.s.Created {
+			// keep a creation time the model already has, at storage precision
+			if t := v.Interface().(time.Time); !t.IsZero() {
+				at = t.UTC().Truncate(time.Microsecond)
+			}
+		}
+		v.Set(reflect.ValueOf(at))
+	}
+	return func() {
+		for i, f := range fields {
+			r.s.Value(ptr, f).Set(old[i])
+		}
+	}
+}
 
 func (r *Repo[T]) version(m *T) (int64, bool) {
 	if r.s.Version == nil {

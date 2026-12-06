@@ -3,6 +3,7 @@ package model
 import (
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,7 +16,9 @@ type PayRun struct {
 	NetMinor  int64     // untagged: net_minor
 	CreatedAt time.Time `db:"created_at"`
 	Notes     string    `db:"-"`
-	internal  string    //nolint:unused
+	internal  string    // unexported fields map too
+	mu        sync.Mutex
+	onChange  func()
 }
 
 type Payslip struct {
@@ -33,16 +36,22 @@ func TestSchemaOfAggregate(t *testing.T) {
 	if s.Table != "pay_runs" {
 		t.Errorf("Table = %s", s.Table)
 	}
-	if got := strings.Join(s.Columns(), ","); got != "id,version,ref,net_minor,created_at" {
+	if got := strings.Join(s.Columns(), ","); got != "id,version,create_time,update_time,delete_time,ref,net_minor,created_at,internal" {
 		t.Errorf("Columns = %s", got)
 	}
-	if s.PK.Column != "id" || s.Version.Column != "version" {
-		t.Errorf("pk = %v, version = %v", s.PK, s.Version)
+	if s.PK.Column != "id" || s.Version.Column != "version" || s.Created.Column != "create_time" ||
+		s.Updated.Column != "update_time" || s.SoftDelete.Column != "delete_time" {
+		t.Errorf("pk = %v, version = %v, created = %v, updated = %v, soft delete = %v", s.PK, s.Version, s.Created, s.Updated, s.SoftDelete)
 	}
-	p := &PayRun{Root: ddd.Root{ID: "run_1", Version: 3}, Ref: "R"}
+	p := &PayRun{Root: ddd.RestoreRoot("run_1", 3, time.Time{}, time.Time{}, nil), Ref: "R"}
 	ptr := reflect.ValueOf(p)
 	if s.Value(ptr, s.PK).Interface() != "run_1" || s.Value(ptr, s.Version).Interface() != int64(3) {
 		t.Error("Value through embedded Root failed")
+	}
+	s.Value(ptr, s.Version).SetInt(4)
+	s.Value(ptr, s.Column("internal")).SetString("set")
+	if p.Version() != 4 || p.internal != "set" {
+		t.Error("private fields must be settable")
 	}
 	*(s.Addr(ptr, s.Column("ref")).(*string)) = "R2"
 	if p.Ref != "R2" {
@@ -161,7 +170,7 @@ func TestCursorRoundTrip(t *testing.T) {
 	s, _ := Of[PayRun](true)
 	order := WithPK(s, mustOrder(t, s, "created_at DESC, net_minor"))
 	at := time.Date(2026, 12, 6, 10, 0, 0, 123456789, time.UTC)
-	p := &PayRun{Root: ddd.Root{ID: "run_9"}, NetMinor: 42, CreatedAt: at}
+	p := &PayRun{Root: ddd.NewRoot("run_9"), NetMinor: 42, CreatedAt: at}
 	c, err := EncodeCursor(s, order, reflect.ValueOf(p))
 	if err != nil {
 		t.Fatal(err)

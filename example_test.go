@@ -12,11 +12,19 @@ import (
 	"github.com/gokoda/porm/memdb"
 )
 
+// PayRun keeps its state private; porm maps id, version, the timestamps,
+// status and due without any persistence code.
 type PayRun struct {
 	ddd.Root
-	Status    string    `db:"status"`
-	CreatedAt time.Time `db:"created_at"`
+	status string
+	due    time.Time
 }
+
+func NewPayRun(id string, due time.Time) *PayRun {
+	return &PayRun{Root: ddd.NewRoot(id), status: "draft", due: due}
+}
+
+func (p *PayRun) Status() string { return p.status }
 
 type PayRunApproved struct {
 	By string `json:"by"`
@@ -25,10 +33,10 @@ type PayRunApproved struct {
 func (PayRunApproved) EventName() string { return "payrun.approved" }
 
 func (p *PayRun) Approve(by string) error {
-	if p.Status != "draft" {
+	if p.status != "draft" {
 		return errs.Precondition("only draft pay runs can be approved")
 	}
-	p.Status = "approved"
+	p.status = "approved"
 	p.Record(PayRunApproved{By: by})
 	return nil
 }
@@ -40,7 +48,7 @@ func Example() {
 	db := memdb.New()
 	payruns := memdb.Repo[PayRun](db)
 
-	_ = payruns.Save(ctx, &PayRun{Root: ddd.Root{ID: "run_1"}, Status: "draft"})
+	_ = payruns.Save(ctx, NewPayRun("run_1", time.Now()))
 
 	err := porm.Tx(ctx, db, func(ctx context.Context) error {
 		p, err := payruns.Find(ctx, "run_1")
@@ -54,12 +62,12 @@ func Example() {
 	})
 
 	p, _ := payruns.Find(ctx, "run_1")
-	fmt.Println(err, p.Status, p.Version)
+	fmt.Println(err, p.Status(), p.Version(), p.UpdateTime().After(p.CreateTime()))
 	for _, m := range db.Messages() {
 		fmt.Println(m.Name, m.Key, string(m.Data))
 	}
 	// Output:
-	// <nil> approved 2
+	// <nil> approved 2 true
 	// payrun.approved run_1 {"by":"ada"}
 }
 
@@ -68,10 +76,10 @@ func ExampleQuery_Page() {
 	payruns := memdb.Repo[PayRun](memdb.New())
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for i := range 5 {
-		_ = payruns.Insert(ctx, &PayRun{Root: ddd.Root{ID: fmt.Sprintf("run_%d", i)}, Status: "draft", CreatedAt: start.Add(time.Duration(i) * time.Hour)})
+		_ = payruns.Insert(ctx, NewPayRun(fmt.Sprintf("run_%d", i), start.Add(time.Duration(i)*time.Hour)))
 	}
 
-	q := payruns.Where("status = ?", "draft").Order("created_at DESC").Limit(2)
+	q := payruns.Where("status = ?", "draft").Order("due DESC").Limit(2)
 	page, _ := q.Page(ctx)
 	for page.Next != "" {
 		fmt.Print(len(page.Items), " ")
@@ -84,7 +92,7 @@ func ExampleQuery_Page() {
 func ExampleRepo_Save_conflict() {
 	ctx := context.Background()
 	payruns := memdb.Repo[PayRun](memdb.New())
-	_ = payruns.Save(ctx, &PayRun{Root: ddd.Root{ID: "run_1"}, Status: "draft"})
+	_ = payruns.Save(ctx, NewPayRun("run_1", time.Now()))
 
 	a, _ := payruns.Find(ctx, "run_1")
 	b, _ := payruns.Find(ctx, "run_1")

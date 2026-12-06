@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unsafe"
 )
 
 // Field is one mapped column.
@@ -24,6 +25,8 @@ type Field struct {
 	Version    bool
 	Unique     bool // memdb enforces it; Postgres enforces its own constraints
 	SoftDelete bool // a *time.Time set by Delete; rows where it is set are hidden
+	Created    bool // a time.Time set on insert when zero
+	Updated    bool // a time.Time set on every insert and update
 }
 
 // Schema is the mapping of one struct type.
@@ -34,6 +37,8 @@ type Schema struct {
 	PK         *Field       // nil if the struct has no pk column
 	Version    *Field       // nil if the struct has no version column
 	SoftDelete *Field       // nil if the struct has no soft_delete column
+	Created    *Field       // nil if the struct has no created column
+	Updated    *Field       // nil if the struct has no updated column
 	byCol      map[string]*Field
 }
 
@@ -49,14 +54,29 @@ func (s *Schema) Columns() []string {
 	return out
 }
 
-// Value returns the value of f in the struct pointed to by ptr.
+// Value returns the settable value of f in the struct pointed to by ptr,
+// even when f (or a struct it is embedded through) is unexported.
 func (s *Schema) Value(ptr reflect.Value, f *Field) reflect.Value {
-	return ptr.Elem().FieldByIndex(f.Index)
+	return FieldAt(ptr.Elem(), f.Index)
 }
 
 // Addr returns a pointer to f in the struct pointed to by ptr, for scanning.
 func (s *Schema) Addr(ptr reflect.Value, f *Field) any {
-	return ptr.Elem().FieldByIndex(f.Index).Addr().Interface()
+	return s.Value(ptr, f).Addr().Interface()
+}
+
+// FieldAt follows index from the addressable struct v. reflect refuses to
+// read or set unexported fields; mapping a model's private state is the
+// point of porm, so each step is re-made through its address, which drops
+// that restriction without copying.
+func FieldAt(v reflect.Value, index []int) reflect.Value {
+	for _, i := range index {
+		v = v.Field(i)
+		if !v.CanSet() && v.CanAddr() {
+			v = reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
+		}
+	}
+	return v
 }
 
 // TableNamer lets a model choose its table name.
@@ -128,7 +148,7 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 				continue
 			}
 		}
-		if !sf.IsExported() {
+		if !tagged && !storable(sf.Type) {
 			continue
 		}
 		name, opts, _ := strings.Cut(tag, ",")
@@ -147,6 +167,10 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 				f.Unique = true
 			case "soft_delete":
 				f.SoftDelete = true
+			case "created":
+				f.Created = true
+			case "updated":
+				f.Updated = true
 			default:
 				return fmt.Errorf("porm: %s.%s: unknown db tag option %q", t, sf.Name, o)
 			}
@@ -178,10 +202,39 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 			}
 			s.SoftDelete = f
 		}
+		for _, role := range []struct {
+			on   bool
+			slot **Field
+			name string
+		}{{f.Created, &s.Created, "created"}, {f.Updated, &s.Updated, "updated"}} {
+			if !role.on {
+				continue
+			}
+			if f.Type != reflect.TypeFor[time.Time]() {
+				return fmt.Errorf("porm: %s: %s column %q must be a time.Time", t, role.name, name)
+			}
+			if *role.slot != nil {
+				return fmt.Errorf("porm: %s has more than one %s column", t, role.name)
+			}
+			*role.slot = f
+		}
 		s.byCol[name] = f
 		s.Fields = append(s.Fields, f)
 	}
 	return nil
+}
+
+// storable reports whether an untagged field holds data rather than
+// machinery: functions, channels and sync primitives are skipped.
+func storable(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return false
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.PkgPath() != "sync" && t.PkgPath() != "sync/atomic"
 }
 
 func tableName(t reflect.Type) string {

@@ -51,7 +51,7 @@ totals, err := porm.Raw[Total](ctx, db, `SELECT status, count(*) AS n FROM pay_r
 
 ## Mapping
 
-`db:"column"` names a column, `db:"column,pk"` the primary key, `db:"column,version"` the optimistic-lock version, `db:"deleted_at,soft_delete"` a `*time.Time` that makes `Delete` soft (queries skip deleted rows unless `.WithDeleted()`), `db:"column,unique"` a unique column (checked by memdb; declare the constraint in your migration), `db:"-"` skips a field. Untagged exported fields map to snake_case, embedded structs are flattened, and the table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
+Mapping is automatic, so aggregates keep their state private and need no conversion code: every field, exported or not, maps to the snake_case of its name (`financialAccountID` → `financial_account_id`), embedded structs are flattened, and functions, channels and sync primitives are skipped. `ddd.Root` brings `id` (primary key), `version` (optimistic lock), `create_time` and `update_time` (stamped on insert and on every write) and `delete_time` (soft delete). Tags refine the rest: `db:"column"` renames, `db:"column,pk"`, `db:"column,version"`, `db:"column,created"`, `db:"column,updated"`, `db:"column,soft_delete"` (a `*time.Time`; queries skip deleted rows unless `.WithDeleted()`, `Purge` removes them), `db:"column,unique"` (checked by memdb; declare the constraint in your migration), and `db:"-"` skips a field. The table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
 
 ## Outbox
 

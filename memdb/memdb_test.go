@@ -5,7 +5,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/gokoda/core/ddd"
 	"github.com/gokoda/core/errs"
@@ -52,7 +51,7 @@ func TestUnsupportedConditionsSayWhy(t *testing.T) {
 func TestParenthesesAndCase(t *testing.T) {
 	e := env(t)
 	ctx := context.Background()
-	_ = e.PayRuns.Insert(ctx, &conformance.PayRun{Status: "draft", Amount: 5, Root: rootID("run_1")})
+	_ = e.PayRuns.Insert(ctx, conformance.NewPayRun("run_1", "draft", 5))
 	rows, err := e.PayRuns.Where("(status = ?) and (amount >= ?)", "draft", 5).All(ctx)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("rows = %d, err = %v", len(rows), err)
@@ -91,14 +90,14 @@ func TestFindConvertsKeyType(t *testing.T) {
 func TestStoredValuesAreCopies(t *testing.T) {
 	e := env(t)
 	ctx := context.Background()
-	p := &conformance.PayRun{Root: rootID("run_1"), Status: "draft"}
+	p := conformance.NewPayRun("run_1", "draft", 0)
 	_ = e.PayRuns.Insert(ctx, p)
-	p.Status = "changed after insert"
+	p.SetStatus("changed after insert")
 	got, _ := e.PayRuns.Find(ctx, "run_1")
-	got.Status = "changed after find"
+	got.SetStatus("changed after find")
 	again, _ := e.PayRuns.Find(ctx, "run_1")
-	if again.Status != "draft" {
-		t.Errorf("stored value aliased: %q", again.Status)
+	if again.Status() != "draft" {
+		t.Errorf("stored value aliased: %q", again.Status())
 	}
 }
 
@@ -145,7 +144,7 @@ func TestConcurrentUse(t *testing.T) {
 func TestMessagesAndClear(t *testing.T) {
 	db := New()
 	ctx := context.Background()
-	p := &conformance.PayRun{Root: rootID("run_1"), Status: "draft", CreatedAt: time.Now()}
+	p := conformance.NewPayRun("run_1", "draft", 0)
 	r := Repo[conformance.PayRun](db)
 	_ = r.Save(ctx, p)
 	_ = p.Approve("ada")
@@ -160,8 +159,6 @@ func TestMessagesAndClear(t *testing.T) {
 		t.Error("ClearMessages did not clear")
 	}
 }
-
-func rootID(id string) ddd.Root { return ddd.Root{ID: id} }
 
 type isoRun struct {
 	ddd.Root
@@ -181,8 +178,7 @@ func TestRowsAreIsolated(t *testing.T) {
 	repo := Repo[isoRun](db)
 	ctx := context.Background()
 	note := "n"
-	r := &isoRun{Lines: []isoLine{{}}, Tags: map[string]string{"a": "1"}, Note: &note}
-	r.ID = "run_1"
+	r := &isoRun{Root: ddd.NewRoot("run_1"), Lines: []isoLine{{}}, Tags: map[string]string{"a": "1"}, Note: &note}
 	r.Record(isoEvent{})
 	if err := repo.Save(ctx, r); err != nil {
 		t.Fatal(err)

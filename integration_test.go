@@ -18,7 +18,6 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
-	"github.com/gokoda/core/ddd"
 	"github.com/gokoda/core/errs"
 	"github.com/gokoda/core/event"
 	"github.com/gokoda/core/retry"
@@ -133,7 +132,7 @@ func TestIntegrationRaw(t *testing.T) {
 	ctx := context.Background()
 	runs := porm.NewRepo[conformance.PayRun](db)
 	for i, st := range []string{"draft", "draft", "paid"} {
-		_ = runs.Insert(ctx, &conformance.PayRun{Root: ddd.Root{ID: fmt.Sprintf("run_%d", i)}, Status: st, CreatedAt: time.Now()})
+		_ = runs.Insert(ctx, conformance.NewPayRun(fmt.Sprintf("run_%d", i), st, 0))
 	}
 	type total struct {
 		Status string `db:"status"`
@@ -150,7 +149,7 @@ func TestIntegrationRaw(t *testing.T) {
 		t.Error("an unmapped result column should fail")
 	}
 	err = db.Tx(ctx, func(ctx context.Context) error {
-		_ = runs.Insert(ctx, &conformance.PayRun{Root: ddd.Root{ID: "run_tx"}, Status: "draft", CreatedAt: time.Now()})
+		_ = runs.Insert(ctx, conformance.NewPayRun("run_tx", "draft", 0))
 		in, err := porm.Raw[total](ctx, db, `SELECT status, count(*) AS n FROM pay_runs WHERE status = $1 GROUP BY status`, "draft")
 		if err != nil || in[0].N != 3 {
 			return fmt.Errorf("Raw should see the tx's own write: %+v, %v", in, err)
@@ -165,7 +164,7 @@ func TestIntegrationRaw(t *testing.T) {
 func TestIntegrationMissingOutboxSaysHowToFix(t *testing.T) {
 	db := freshDB(t, true)
 	runs := porm.NewRepo[conformance.PayRun](db)
-	p := &conformance.PayRun{Root: ddd.Root{ID: "run_1"}, Status: "draft", CreatedAt: time.Now()}
+	p := conformance.NewPayRun("run_1", "draft", 0)
 	_ = p.Approve("ada")
 	err := runs.Save(context.Background(), p)
 	if err == nil || !strings.Contains(err.Error(), "porm.OutboxSQL") {
@@ -358,7 +357,7 @@ func TestIntegrationRelayWakesOnNotify(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // let it take the lock and start listening
 	start := time.Now()
 	runs := porm.NewRepo[conformance.PayRun](db)
-	p := &conformance.PayRun{Root: ddd.Root{ID: "run_n"}, Status: "draft", CreatedAt: time.Now()}
+	p := conformance.NewPayRun("run_n", "draft", 0)
 	_ = p.Approve("ada")
 	if err := runs.Save(context.Background(), p); err != nil {
 		t.Fatal(err)
