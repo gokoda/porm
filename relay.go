@@ -224,7 +224,7 @@ func (r *Relay) relayBatch(ctx context.Context, l *slog.Logger) (int, error) {
 		}
 		var published []int64
 		for _, row := range rows {
-			perr := r.pub.Publish(ctx, row.msg)
+			perr := r.pub.Publish(traceContext(ctx, row.msg.Headers), row.msg)
 			if perr == nil {
 				published = append(published, row.seq)
 				handled++

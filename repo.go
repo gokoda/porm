@@ -234,6 +234,9 @@ func (r *Repo[T]) save(ctx context.Context, m *T) error {
 	if err != nil {
 		return err
 	}
+	for i := range msgs {
+		msgs[i].Headers = withTrace(ctx, msgs[i].Headers)
+	}
 	return r.b.AddMessages(ctx, msgs)
 }
 
