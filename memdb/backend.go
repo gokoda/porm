@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/gokoda/core/errs"
 	"github.com/gokoda/core/event"
@@ -42,6 +43,38 @@ func (b *backend[T]) key(id any) (any, error) {
 
 func (b *backend[T]) pk(m *T) any { return b.s.Value(reflect.ValueOf(m), b.s.PK).Interface() }
 
+// deleted reports whether a stored row is soft-deleted.
+func (b *backend[T]) deleted(row T) bool {
+	sd := b.s.SoftDelete
+	return sd != nil && !b.s.Value(reflect.ValueOf(&row), sd).IsNil()
+}
+
+// checkUnique returns a conflict if another row has the same value in a
+// unique column. The caller holds the lock.
+func (b *backend[T]) checkUnique(m *T) error {
+	k := b.pk(m)
+	mv := reflect.ValueOf(m)
+	for _, f := range b.s.Fields {
+		if !f.Unique {
+			continue
+		}
+		v := b.s.Value(mv, f).Interface()
+		if isNull(v) {
+			continue // like SQL, NULLs never collide
+		}
+		for rk, stored := range b.rows() {
+			if rk == k {
+				continue
+			}
+			row := stored.(T)
+			if compare(b.s.Value(reflect.ValueOf(&row), f).Interface(), v) == 0 {
+				return errs.Conflict("%s with %s %v already exists", b.s.Table, f.Column, v).WithDetail("column", f.Column)
+			}
+		}
+	}
+	return nil
+}
+
 func (b *backend[T]) rows() map[any]any { return b.db.table(b.s.Table) }
 
 func (b *backend[T]) Find(ctx context.Context, id any) (*T, error) {
@@ -52,7 +85,7 @@ func (b *backend[T]) Find(ctx context.Context, id any) (*T, error) {
 	var out *T
 	err = b.db.read(func() error {
 		v, ok := b.rows()[k]
-		if !ok {
+		if !ok || b.deleted(v.(T)) {
 			return model.NotFound(b.s, id)
 		}
 		c := v.(T)
@@ -68,6 +101,9 @@ func (b *backend[T]) Insert(ctx context.Context, m *T) error {
 		if _, ok := b.rows()[k]; ok {
 			return model.Duplicate(b.s, k)
 		}
+		if err := b.checkUnique(m); err != nil {
+			return err
+		}
 		b.rows()[k] = *m
 		return nil
 	})
@@ -77,8 +113,11 @@ func (b *backend[T]) Update(ctx context.Context, m *T) error {
 	return b.db.write(ctx, func() error {
 		k := b.pk(m)
 		stored, ok := b.rows()[k]
-		if !ok {
+		if !ok || b.deleted(stored.(T)) {
 			return model.NotFound(b.s, k)
+		}
+		if err := b.checkUnique(m); err != nil {
+			return err
 		}
 		c := *m
 		if v := b.s.Version; v != nil {
@@ -98,6 +137,9 @@ func (b *backend[T]) Upsert(ctx context.Context, m *T) (int64, error) {
 	var version int64
 	err := b.db.write(ctx, func() error {
 		k := b.pk(m)
+		if err := b.checkUnique(m); err != nil {
+			return err
+		}
 		c := *m
 		if v := b.s.Version; v != nil {
 			version = 1
@@ -114,6 +156,28 @@ func (b *backend[T]) Upsert(ctx context.Context, m *T) (int64, error) {
 }
 
 func (b *backend[T]) Delete(ctx context.Context, id any) error {
+	sd := b.s.SoftDelete
+	if sd == nil {
+		return b.Purge(ctx, id)
+	}
+	k, err := b.key(id)
+	if err != nil {
+		return err
+	}
+	return b.db.write(ctx, func() error {
+		v, ok := b.rows()[k]
+		if !ok || b.deleted(v.(T)) {
+			return model.NotFound(b.s, id)
+		}
+		row := v.(T)
+		now := time.Now().UTC()
+		b.s.Value(reflect.ValueOf(&row), sd).Set(reflect.ValueOf(&now))
+		b.rows()[k] = row
+		return nil
+	})
+}
+
+func (b *backend[T]) Purge(ctx context.Context, id any) error {
 	k, err := b.key(id)
 	if err != nil {
 		return err
@@ -123,6 +187,38 @@ func (b *backend[T]) Delete(ctx context.Context, id any) error {
 			return model.NotFound(b.s, id)
 		}
 		delete(b.rows(), k)
+		return nil
+	})
+}
+
+func (b *backend[T]) Restore(ctx context.Context, id any) error {
+	sd := b.s.SoftDelete
+	if sd == nil {
+		return errs.New(errs.KindUnknown, "porm: %s has no soft_delete column to restore", b.s.Table)
+	}
+	k, err := b.key(id)
+	if err != nil {
+		return err
+	}
+	return b.db.write(ctx, func() error {
+		v, ok := b.rows()[k]
+		if !ok || !b.deleted(v.(T)) {
+			return model.NotFound(b.s, id)
+		}
+		row := v.(T)
+		b.s.Value(reflect.ValueOf(&row), sd).Set(reflect.Zero(sd.Type))
+		b.rows()[k] = row
+		return nil
+	})
+}
+
+func (b *backend[T]) InsertAll(ctx context.Context, ms []*T) error {
+	return b.db.Tx(ctx, func(ctx context.Context) error {
+		for _, m := range ms {
+			if err := b.Insert(ctx, m); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }
@@ -138,6 +234,9 @@ func (b *backend[T]) matching(sp porm.Spec) ([]*T, error) {
 	err = b.db.read(func() error {
 		for _, v := range b.rows() {
 			c := v.(T)
+			if !sp.WithDeleted && b.deleted(c) {
+				continue
+			}
 			row := reflect.ValueOf(&c)
 			ok, err := pred(row)
 			if err != nil {
@@ -201,7 +300,7 @@ func (b *backend[T]) Select(ctx context.Context, sp porm.Spec) ([]*T, error) {
 }
 
 func (b *backend[T]) Count(ctx context.Context, sp porm.Spec) (int64, error) {
-	rows, err := b.matching(porm.Spec{Where: sp.Where})
+	rows, err := b.matching(porm.Spec{Where: sp.Where, WithDeleted: sp.WithDeleted})
 	return int64(len(rows)), err
 }
 

@@ -72,6 +72,9 @@ func selectSQL(s *model.Schema, sp Spec, count bool) (string, []any, error) {
 		}
 		conds = append(conds, "("+sql+")")
 	}
+	if sd := s.SoftDelete; sd != nil && !sp.WithDeleted {
+		conds = append(conds, ident(sd.Column)+" IS NULL")
+	}
 	if sp.After != nil {
 		conds = append(conds, keyset(sp.Order, sp.After, &n, &args))
 	}

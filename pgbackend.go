@@ -32,8 +32,16 @@ func (b *pgBackend[T]) Tx(ctx context.Context, fn func(context.Context) error, o
 	return b.db.Tx(ctx, fn, opts...)
 }
 
+// alive is " AND <soft_delete> IS NULL" for soft-deleting models, else "".
+func (b *pgBackend[T]) alive() string {
+	if sd := b.s.SoftDelete; sd != nil {
+		return " AND " + ident(sd.Column) + " IS NULL"
+	}
+	return ""
+}
+
 func (b *pgBackend[T]) Find(ctx context.Context, id any) (*T, error) {
-	sql := "SELECT " + columnList(b.s) + " FROM " + b.table + " WHERE " + ident(b.s.PK.Column) + " = $1"
+	sql := "SELECT " + columnList(b.s) + " FROM " + b.table + " WHERE " + ident(b.s.PK.Column) + " = $1" + b.alive()
 	rows, err := b.query(ctx, sql, id)
 	if err != nil {
 		return nil, err
@@ -114,7 +122,7 @@ func (b *pgBackend[T]) Update(ctx context.Context, m *T) error {
 		sets = append(sets, ident(f.Column)+" = $"+strconv.Itoa(len(args)))
 	}
 	args = append(args, id)
-	where := ident(b.s.PK.Column) + " = $" + strconv.Itoa(len(args))
+	where := ident(b.s.PK.Column) + " = $" + strconv.Itoa(len(args)) + b.alive()
 	if v := b.s.Version; v != nil {
 		cur := b.s.Value(ptr, v).Int()
 		args = append(args, cur+1)
@@ -133,7 +141,7 @@ func (b *pgBackend[T]) Update(ctx context.Context, m *T) error {
 		return nil
 	}
 	var exists bool
-	if err := b.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM "+b.table+" WHERE "+ident(b.s.PK.Column)+" = $1)", id).Scan(&exists); err != nil {
+	if err := b.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM "+b.table+" WHERE "+ident(b.s.PK.Column)+" = $1"+b.alive()+")", id).Scan(&exists); err != nil {
 		return err
 	}
 	if exists && b.s.Version != nil {
@@ -172,12 +180,60 @@ func (b *pgBackend[T]) Upsert(ctx context.Context, m *T) (int64, error) {
 }
 
 func (b *pgBackend[T]) Delete(ctx context.Context, id any) error {
-	tag, err := b.db.Exec(ctx, "DELETE FROM "+b.table+" WHERE "+ident(b.s.PK.Column)+" = $1", id)
+	sd := b.s.SoftDelete
+	if sd == nil {
+		return b.Purge(ctx, id)
+	}
+	return b.affectOne(ctx, id, "UPDATE "+b.table+" SET "+ident(sd.Column)+" = now() WHERE "+
+		ident(b.s.PK.Column)+" = $1 AND "+ident(sd.Column)+" IS NULL")
+}
+
+func (b *pgBackend[T]) Purge(ctx context.Context, id any) error {
+	return b.affectOne(ctx, id, "DELETE FROM "+b.table+" WHERE "+ident(b.s.PK.Column)+" = $1")
+}
+
+func (b *pgBackend[T]) Restore(ctx context.Context, id any) error {
+	sd := b.s.SoftDelete
+	if sd == nil {
+		return errs.New(errs.KindUnknown, "porm: %s has no soft_delete column to restore", b.s.Table)
+	}
+	return b.affectOne(ctx, id, "UPDATE "+b.table+" SET "+ident(sd.Column)+" = NULL WHERE "+
+		ident(b.s.PK.Column)+" = $1 AND "+ident(sd.Column)+" IS NOT NULL")
+}
+
+// affectOne runs a statement keyed by id and reports not found if no row changed.
+func (b *pgBackend[T]) affectOne(ctx context.Context, id any, sql string) error {
+	tag, err := b.db.Exec(ctx, sql, id)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return model.NotFound(b.s, id)
+	}
+	return nil
+}
+
+// maxParams keeps multi-row inserts under Postgres's 65535-parameter limit.
+const maxParams = 60000
+
+func (b *pgBackend[T]) InsertAll(ctx context.Context, ms []*T) error {
+	cols := len(b.s.Fields)
+	perStmt := max(1, maxParams/cols)
+	for start := 0; start < len(ms); start += perStmt {
+		chunk := ms[start:min(start+perStmt, len(ms))]
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO " + b.table + " (" + columnList(b.s) + ") VALUES ")
+		args := make([]any, 0, len(chunk)*cols)
+		for i, m := range chunk {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("(" + placeholders(len(args)+1, cols) + ")")
+			args = append(args, b.values(m)...)
+		}
+		if _, err := b.db.Exec(ctx, sb.String(), args...); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -215,6 +271,10 @@ func addMessages(ctx context.Context, db *pg.DB, msgs []event.Message) error {
 		args = append(args, m.ID, m.Name, m.Key, m.Time, h, m.Data)
 	}
 	_, err := db.Exec(ctx, sb.String(), args...)
+	if err == nil {
+		// Wake the relay; inside a transaction Postgres delivers it on commit.
+		_, err = db.Exec(ctx, "SELECT pg_notify($1, '')", outboxChannel)
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table
 		return errs.Wrap(err, errs.KindUnknown, "the %s table does not exist: add porm.OutboxSQL to your migrations", OutboxTable)

@@ -16,8 +16,8 @@
 //	col IS NULL   col IS NOT NULL   col = ANY(?)   col <> ALL(?)
 //	col LIKE ?   col ILIKE ?   col NOT LIKE ?
 //
-// Anything else returns an error that says so. Unique constraints other
-// than the primary key, foreign keys and defaults are not emulated.
+// Anything else returns an error that says so. Columns tagged unique are
+// checked; foreign keys, check constraints and defaults are not emulated.
 // Transactions run one at a time; values are stored as shallow copies.
 package memdb
 
@@ -72,14 +72,16 @@ type txKey struct{ db *DB }
 func (db *DB) inTx(ctx context.Context) bool { return ctx.Value(txKey{db}) != nil }
 
 // Tx runs fn in a transaction: if fn returns an error or panics, every
-// change made through ctx is undone. Nested calls join the outer
-// transaction. Options are accepted for compatibility and ignored.
+// change made through ctx is undone. A Tx inside another works like a
+// Postgres savepoint: if it fails, only its own changes are undone and the
+// error goes back to the outer function. Options are accepted for
+// compatibility and ignored.
 func (db *DB) Tx(ctx context.Context, fn func(ctx context.Context) error, _ ...pg.TxOption) (err error) {
-	if db.inTx(ctx) {
-		return fn(ctx)
+	if !db.inTx(ctx) {
+		db.txMu.Lock()
+		defer db.txMu.Unlock()
+		ctx = context.WithValue(ctx, txKey{db}, true)
 	}
-	db.txMu.Lock()
-	defer db.txMu.Unlock()
 	tables, outbox := db.snapshot()
 	restore := func() {
 		db.mu.Lock()
@@ -92,7 +94,7 @@ func (db *DB) Tx(ctx context.Context, fn func(ctx context.Context) error, _ ...p
 			panic(p)
 		}
 	}()
-	if err = fn(context.WithValue(ctx, txKey{db}, true)); err != nil {
+	if err = fn(ctx); err != nil {
 		restore()
 	}
 	return err

@@ -14,11 +14,12 @@ const DefaultPageSize = 50
 // Query is a SELECT being built. Each method returns a new Query, so a
 // partly built query can be shared and extended safely.
 type Query[T any] struct {
-	r     *Repo[T]
-	where []Cond
-	order string
-	limit int
-	after string
+	r           *Repo[T]
+	where       []Cond
+	order       string
+	limit       int
+	after       string
+	withDeleted bool
 }
 
 func (q *Query[T]) clone() *Query[T] {
@@ -61,6 +62,13 @@ func (q *Query[T]) After(cursor string) *Query[T] {
 	return c
 }
 
+// WithDeleted includes soft-deleted rows.
+func (q *Query[T]) WithDeleted() *Query[T] {
+	c := q.clone()
+	c.withDeleted = true
+	return c
+}
+
 // spec turns the query into a backend Spec. Pagination (a cursor, or
 // paging) needs a total order, so the primary key is appended to it.
 func (q *Query[T]) spec(paging bool) (Spec, error) {
@@ -69,7 +77,7 @@ func (q *Query[T]) spec(paging bool) (Spec, error) {
 	if err != nil {
 		return Spec{}, errs.Wrap(err, errs.KindInvalid, "%s", err.Error())
 	}
-	sp := Spec{Where: q.where, Limit: q.limit}
+	sp := Spec{Where: q.where, Limit: q.limit, WithDeleted: q.withDeleted}
 	if paging || q.after != "" {
 		order = model.WithPK(s, order)
 	}
@@ -116,7 +124,7 @@ func (q *Query[T]) Count(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return q.r.b.Count(ctx, Spec{Where: sp.Where})
+	return q.r.b.Count(ctx, Spec{Where: sp.Where, WithDeleted: sp.WithDeleted})
 }
 
 // Exists reports whether any row matches.

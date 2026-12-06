@@ -18,8 +18,11 @@
 // porm/memdb returns the same *Repo backed by memory.
 //
 // Mapping: `db:"column"` names a column, `db:"column,pk"` marks the primary
-// key, `db:"column,version"` the optimistic-lock version, and `db:"-"`
-// skips a field. Untagged exported fields map to their snake_case names, and
+// key, `db:"column,version"` the optimistic-lock version,
+// `db:"column,soft_delete"` a *time.Time that Delete sets instead of
+// removing the row, `db:"column,unique"` a unique column (enforced by
+// memdb; declare the constraint in your migration for Postgres), and
+// `db:"-"` skips a field. Untagged exported fields map to their snake_case names, and
 // embedded structs (such as ddd.Root) are flattened. The table is the
 // result of a TableName() string method, or the snake_case plural of the
 // type name (PayRun → pay_runs).
@@ -56,7 +59,14 @@ type Backend[T any] interface {
 	Insert(ctx context.Context, m *T) error
 	Update(ctx context.Context, m *T) error
 	Upsert(ctx context.Context, m *T) (version int64, err error)
+	// InsertAll inserts several rows at once, as given.
+	InsertAll(ctx context.Context, ms []*T) error
+	// Delete sets the soft_delete column if the model has one, and removes
+	// the row otherwise; Purge always removes it; Restore clears the
+	// soft_delete column. All return errs.KindNotFound for a missing row.
 	Delete(ctx context.Context, id any) error
+	Purge(ctx context.Context, id any) error
+	Restore(ctx context.Context, id any) error
 	Select(ctx context.Context, q Spec) ([]*T, error)
 	Count(ctx context.Context, q Spec) (int64, error)
 	// AddMessages writes messages to the outbox, in the transaction in ctx.
@@ -70,6 +80,8 @@ type Spec struct {
 	Order []model.OrderBy // empty means unordered
 	Limit int             // zero means no limit
 	After []any           // keyset values, one per Order term; nil means from the start
+	// WithDeleted includes soft-deleted rows; otherwise backends skip them.
+	WithDeleted bool
 }
 
 // Cond is one WHERE condition with its arguments.
@@ -167,55 +179,127 @@ func (r *Repo[T]) Upsert(ctx context.Context, m *T) error {
 }
 
 // Delete removes the row with the given primary key, or returns an
-// errs.KindNotFound error.
+// errs.KindNotFound error. If T has a soft_delete column (a *time.Time
+// tagged `db:"deleted_at,soft_delete"`), Delete sets it instead, and Find
+// and queries skip the row unless the query asks for WithDeleted.
 func (r *Repo[T]) Delete(ctx context.Context, id any) error { return r.b.Delete(ctx, id) }
 
 // Save stores an aggregate and its recorded events in one transaction
 // (joining the one in ctx, if any). A versioned model at version 0 is
 // inserted, otherwise updated with the version check; a model without a
 // version column is upserted. If T embeds ddd.Root, the events recorded
-// since the last save are written to the outbox and cleared once saved.
+// since the last save are written to the outbox, with their aggregate type
+// and the correlation and causation IDs from ctx (see ddd.Events), and
+// cleared once saved.
 //
 // If the transaction fails, m's version and events are left as they were.
 // If Save joined an outer transaction that later rolls back, m is not
 // restored: reload it before retrying.
 func (r *Repo[T]) Save(ctx context.Context, m *T) error {
-	agg, isAgg := any(m).(ddd.Aggregate)
 	before, versioned := r.version(m)
-	err := r.b.Tx(ctx, func(ctx context.Context) error {
-		var err error
-		switch {
-		case versioned && before == 0:
-			err = r.Insert(ctx, m)
-		case versioned:
-			err = r.Update(ctx, m)
-		default:
-			err = r.Upsert(ctx, m)
-		}
-		if err != nil || !isAgg {
-			return err
-		}
-		evs := agg.AggregateRoot().Events()
-		if len(evs) == 0 {
-			return nil
-		}
-		msgs, err := event.Marshal(evs...)
-		if err != nil {
-			return err
-		}
-		return r.b.AddMessages(ctx, msgs)
-	})
+	err := r.b.Tx(ctx, func(ctx context.Context) error { return r.save(ctx, m) })
 	if err != nil {
 		if versioned {
 			r.setVersion(m, before)
 		}
 		return err
 	}
-	if isAgg {
+	if agg, ok := any(m).(ddd.Aggregate); ok {
 		agg.AggregateRoot().PullEvents()
 	}
 	return nil
 }
+
+// save writes m and its events; the caller provides the transaction.
+func (r *Repo[T]) save(ctx context.Context, m *T) error {
+	before, versioned := r.version(m)
+	var err error
+	switch {
+	case versioned && before == 0:
+		err = r.Insert(ctx, m)
+	case versioned:
+		err = r.Update(ctx, m)
+	default:
+		err = r.Upsert(ctx, m)
+	}
+	agg, isAgg := any(m).(ddd.Aggregate)
+	if err != nil || !isAgg {
+		return err
+	}
+	evs := ddd.Events(ctx, agg)
+	if len(evs) == 0 {
+		return nil
+	}
+	msgs, err := event.Marshal(evs...)
+	if err != nil {
+		return err
+	}
+	return r.b.AddMessages(ctx, msgs)
+}
+
+// SaveAll saves several aggregates and their events in one transaction:
+// all are stored or none. On failure every model's version and events are
+// left as they were.
+func (r *Repo[T]) SaveAll(ctx context.Context, ms ...*T) error {
+	before := make([]int64, len(ms))
+	for i, m := range ms {
+		before[i], _ = r.version(m)
+	}
+	err := r.b.Tx(ctx, func(ctx context.Context) error {
+		for _, m := range ms {
+			if err := r.save(ctx, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if r.s.Version != nil {
+			for i, m := range ms {
+				r.setVersion(m, before[i])
+			}
+		}
+		return err
+	}
+	for _, m := range ms {
+		if agg, ok := any(m).(ddd.Aggregate); ok {
+			agg.AggregateRoot().PullEvents()
+		}
+	}
+	return nil
+}
+
+// InsertAll inserts several rows in one statement (versioned models at
+// version 1). Unlike SaveAll it writes no events; use it for bulk loads.
+func (r *Repo[T]) InsertAll(ctx context.Context, ms ...*T) error {
+	if len(ms) == 0 {
+		return nil
+	}
+	before := make([]int64, len(ms))
+	for i, m := range ms {
+		if old, ok := r.version(m); ok {
+			before[i] = old
+			r.setVersion(m, 1)
+		}
+	}
+	if err := r.b.InsertAll(ctx, ms); err != nil {
+		if r.s.Version != nil {
+			for i, m := range ms {
+				r.setVersion(m, before[i])
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// Purge removes the row with the given primary key, even if the model has
+// a soft_delete column, or returns an errs.KindNotFound error.
+func (r *Repo[T]) Purge(ctx context.Context, id any) error { return r.b.Purge(ctx, id) }
+
+// Restore undoes a soft delete. It returns an errs.KindNotFound error if no
+// soft-deleted row has that key, and an error if T has no soft_delete column.
+func (r *Repo[T]) Restore(ctx context.Context, id any) error { return r.b.Restore(ctx, id) }
 
 // Query starts an empty query: every row, unordered.
 func (r *Repo[T]) Query() *Query[T] { return &Query[T]{r: r} }
@@ -243,3 +327,5 @@ func (r *Repo[T]) setVersion(m *T, v int64) {
 // ErrNotFound reports whether err is an errs.KindNotFound error, for
 // readability at call sites: if porm.ErrNotFound(err) { … }.
 func ErrNotFound(err error) bool { return errs.Is(err, errs.KindNotFound) }
+
+var _ ddd.Repository[struct{ ddd.Root }] = (*Repo[struct{ ddd.Root }])(nil)

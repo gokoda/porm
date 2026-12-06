@@ -11,6 +11,9 @@ import (
 // from. It lives in the connection's search_path (pg.Config.Schema).
 const OutboxTable = "porm_outbox"
 
+// outboxChannel is the LISTEN/NOTIFY channel that wakes the relay.
+const outboxChannel = "porm_outbox"
+
 // OutboxSQL creates the outbox table. Put it in a goose migration:
 //
 //	-- +goose Up
