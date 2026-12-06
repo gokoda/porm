@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/gokoda/core/app"
 	"github.com/gokoda/core/event"
 	"github.com/gokoda/core/log"
@@ -46,8 +48,9 @@ type relayOptions struct {
 // RelayOption configures a Relay.
 type RelayOption func(*relayOptions)
 
-// WithInterval sets how long the relay sleeps when the outbox is empty
-// (default 500ms).
+// WithInterval sets the longest the relay waits when the outbox is empty
+// (default 5s). New messages wake it at once through LISTEN/NOTIFY; the
+// interval is the fallback if a notification is missed.
 func WithInterval(d time.Duration) RelayOption { return func(o *relayOptions) { o.interval = d } }
 
 // WithBatchSize sets how many messages one transaction handles (default 100).
@@ -76,7 +79,7 @@ func WithRelayName(name string) RelayOption { return func(o *relayOptions) { o.n
 func NewRelay(db *pg.DB, pub event.Publisher, opts ...RelayOption) *Relay {
 	o := relayOptions{
 		name:      "outbox-relay",
-		interval:  500 * time.Millisecond,
+		interval:  5 * time.Second,
 		batch:     100,
 		backoff:   retry.Backoff{Initial: time.Second, Max: time.Minute, Multiplier: 2, Jitter: 0.2},
 		retention: 72 * time.Hour,
@@ -127,6 +130,8 @@ func (r *Relay) run(ctx context.Context) error {
 
 // lead relays batches until ctx ends.
 func (r *Relay) lead(ctx context.Context, l *slog.Logger) {
+	wait := r.listen(ctx, l)
+	defer wait.close()
 	failures := 0
 	var lastCleanup time.Time
 	for ctx.Err() == nil {
@@ -149,8 +154,54 @@ func (r *Relay) lead(ctx context.Context, l *slog.Logger) {
 			lastCleanup = time.Now()
 		}
 		if n < r.o.batch {
-			sleep(ctx, r.o.interval)
+			wait.next(ctx, r.o.interval)
 		}
+	}
+}
+
+// waiter waits for an outbox notification or the interval, whichever
+// comes first. Without a listening connection it just sleeps.
+type waiter struct {
+	conn *pgxpool.Conn
+}
+
+// listen takes a connection and LISTENs on the outbox channel. If that
+// fails, the relay falls back to polling.
+func (r *Relay) listen(ctx context.Context, l *slog.Logger) *waiter {
+	conn, err := r.db.Pool().Acquire(ctx)
+	if err != nil {
+		l.Warn("cannot listen for outbox notifications; polling", "err", err)
+		return &waiter{}
+	}
+	if _, err := conn.Exec(ctx, "LISTEN "+outboxChannel); err != nil {
+		conn.Release()
+		l.Warn("cannot listen for outbox notifications; polling", "err", err)
+		return &waiter{}
+	}
+	return &waiter{conn: conn}
+}
+
+func (w *waiter) next(ctx context.Context, max time.Duration) {
+	if w.conn == nil {
+		sleep(ctx, max)
+		return
+	}
+	wctx, cancel := context.WithTimeout(ctx, max)
+	defer cancel()
+	_, err := w.conn.Conn().WaitForNotification(wctx)
+	if err != nil && wctx.Err() == nil {
+		// The connection broke: drop it and poll from now on.
+		_ = w.conn.Conn().Close(context.Background())
+		w.conn.Release()
+		w.conn = nil
+		sleep(ctx, max)
+	}
+}
+
+func (w *waiter) close() {
+	if w.conn != nil {
+		_, _ = w.conn.Exec(context.Background(), "UNLISTEN *")
+		w.conn.Release()
 	}
 }
 
