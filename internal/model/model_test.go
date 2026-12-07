@@ -201,3 +201,34 @@ func mustOrder(t *testing.T, s *Schema, o string) []OrderBy {
 	}
 	return out
 }
+
+type slip struct {
+	ddd.Entity[string]
+	net int64
+}
+
+// ddd's types carry no tags; porm knows their fields by type.
+func TestKnowsDDDTypesWithoutTags(t *testing.T) {
+	s, err := Of[PayRun](true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.PK.Column != "id" || s.Version.Column != "version" || s.Created.Column != "create_time" ||
+		s.Updated.Column != "update_time" || s.SoftDelete.Column != "delete_time" || s.Column("events") != nil {
+		t.Errorf("Root roles = pk %v, version %v, created %v, updated %v, soft delete %v", s.PK, s.Version, s.Created, s.Updated, s.SoftDelete)
+	}
+	e, err := Of[slip](true)
+	if err != nil || e.PK.Column != "id" || e.PK.GoName != "id" {
+		t.Errorf("Entity pk = %+v, %v", e, err)
+	}
+	if _, ok := KnownTag(reflect.TypeFor[slip](), "id"); ok {
+		t.Error("KnownTag applies only to ddd's own types")
+	}
+}
+
+func TestSplitOptionsKeepsParentheses(t *testing.T) {
+	got := splitOptions("unique,type=numeric(20,2),index")
+	if strings.Join(got, "|") != "unique|type=numeric(20,2)|index" {
+		t.Errorf("splitOptions = %q", got)
+	}
+}

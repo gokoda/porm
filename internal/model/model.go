@@ -18,6 +18,7 @@ import (
 
 // Field is one mapped column.
 type Field struct {
+	GoName     string // the struct field's name
 	Column     string
 	Index      []int // reflect field index path, through embedded structs
 	Type       reflect.Type
@@ -134,6 +135,9 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 	for i := range t.NumField() {
 		sf := t.Field(i)
 		tag, tagged := sf.Tag.Lookup("db")
+		if !tagged {
+			tag, tagged = KnownTag(t, sf.Name)
+		}
 		if tag == "-" {
 			continue
 		}
@@ -150,14 +154,14 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 				continue
 			}
 		}
-		if !tagged && !storable(sf.Type) {
+		if !tagged && !Storable(sf.Type) {
 			continue
 		}
 		name, opts, _ := strings.Cut(tag, ",")
 		if name == "" {
 			name = Snake(sf.Name)
 		}
-		f := &Field{Column: name, Index: idx, Type: sf.Type}
+		f := &Field{GoName: sf.Name, Column: name, Index: idx, Type: sf.Type}
 		for _, o := range splitOptions(opts) {
 			o = strings.TrimSpace(o)
 			if typ, ok := strings.CutPrefix(o, "type="); ok {
@@ -257,9 +261,37 @@ func splitOptions(s string) []string {
 	return append(out, s[start:])
 }
 
-// storable reports whether an untagged field holds data rather than
+// KnownTag returns the tag porm gives a field of a struct it knows, so
+// core's domain types carry no persistence tags: ddd.Root's id, version and
+// times and ddd.Entity's id. Their pending events are never stored.
+func KnownTag(t reflect.Type, field string) (string, bool) {
+	if t.PkgPath() != dddPkg {
+		return "", false
+	}
+	switch {
+	case t.Name() == "Root":
+		tag, ok := rootTags[field]
+		return tag, ok
+	case strings.HasPrefix(t.Name(), "Entity[") && field == "id":
+		return "id,pk", true
+	}
+	return "", false
+}
+
+const dddPkg = "github.com/gokoda/core/ddd"
+
+var rootTags = map[string]string{
+	"id":         "id,pk",
+	"version":    "version,version",
+	"createTime": "create_time,created",
+	"updateTime": "update_time,updated",
+	"deleteTime": "delete_time,soft_delete",
+	"events":     "-",
+}
+
+// Storable reports whether an untagged field holds data rather than
 // machinery: functions, channels and sync primitives are skipped.
-func storable(t reflect.Type) bool {
+func Storable(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
 		return false
@@ -396,4 +428,53 @@ func DecodeCursor(order []OrderBy, cursor string) ([]any, error) {
 		out[i] = v.Elem().Interface()
 	}
 	return out, nil
+}
+
+// DeepCopy copies v so the result shares no mutable memory with it.
+// Unexported struct fields are copied by value.
+func DeepCopy(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
+		}
+		n := reflect.New(v.Type().Elem())
+		n.Elem().Set(DeepCopy(v.Elem()))
+		return n
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		n := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			n.Index(i).Set(DeepCopy(v.Index(i)))
+		}
+		return n
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		n := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for it := v.MapRange(); it.Next(); {
+			n.SetMapIndex(it.Key(), DeepCopy(it.Value()))
+		}
+		return n
+	case reflect.Array:
+		n := reflect.New(v.Type()).Elem()
+		for i := range v.Len() {
+			n.Index(i).Set(DeepCopy(v.Index(i)))
+		}
+		return n
+	case reflect.Struct:
+		n := reflect.New(v.Type()).Elem()
+		n.Set(v)
+		for i := range v.NumField() {
+			if n.Field(i).CanSet() {
+				n.Field(i).Set(DeepCopy(v.Field(i)))
+			}
+		}
+		return n
+	default:
+		return v
+	}
 }
