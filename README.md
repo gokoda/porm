@@ -101,6 +101,10 @@ db.Messages()                       // what Save wrote to the outbox
 
 `memdb` passes the same conformance tests as Postgres. Its `Where` understands `col op ?`, `IS [NOT] NULL`, `= ANY(?)`, `<> ALL(?)` and `[NOT] [I]LIKE ?` joined by `AND`, and says so when it meets anything else.
 
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 MIT
