@@ -23,10 +23,12 @@ type Field struct {
 	Type       reflect.Type
 	PK         bool
 	Version    bool
-	Unique     bool // memdb enforces it; Postgres enforces its own constraints
-	SoftDelete bool // a *time.Time set by Delete; rows where it is set are hidden
-	Created    bool // a time.Time set on insert when zero
-	Updated    bool // a time.Time set on every insert and update
+	Unique     bool   // memdb enforces it; Postgres enforces its own constraints
+	SoftDelete bool   // a *time.Time set by Delete; rows where it is set are hidden
+	Created    bool   // a time.Time set on insert when zero
+	Updated    bool   // a time.Time set on every insert and update
+	Indexed    bool   // porm.Migrate creates an index on the column
+	SQLType    string // the column type porm.Migrate uses instead of the one it derives
 }
 
 // Schema is the mapping of one struct type.
@@ -156,8 +158,16 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 			name = Snake(sf.Name)
 		}
 		f := &Field{Column: name, Index: idx, Type: sf.Type}
-		for _, o := range strings.Split(opts, ",") {
-			switch strings.TrimSpace(o) {
+		for _, o := range splitOptions(opts) {
+			o = strings.TrimSpace(o)
+			if typ, ok := strings.CutPrefix(o, "type="); ok {
+				if typ = strings.TrimSpace(typ); typ == "" {
+					return fmt.Errorf("porm: %s.%s: empty type= option", t, sf.Name)
+				}
+				f.SQLType = typ
+				continue
+			}
+			switch o {
 			case "":
 			case "pk":
 				f.PK = true
@@ -171,6 +181,8 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 				f.Created = true
 			case "updated":
 				f.Updated = true
+			case "index":
+				f.Indexed = true
 			default:
 				return fmt.Errorf("porm: %s.%s: unknown db tag option %q", t, sf.Name, o)
 			}
@@ -222,6 +234,27 @@ func walk(t reflect.Type, index []int, s *Schema) error {
 		s.Fields = append(s.Fields, f)
 	}
 	return nil
+}
+
+// splitOptions splits tag options on commas outside parentheses, so
+// type=numeric(20,2) stays one option.
+func splitOptions(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i, r := range s {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(out, s[start:])
 }
 
 // storable reports whether an untagged field holds data rather than
