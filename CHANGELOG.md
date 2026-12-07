@@ -2,7 +2,7 @@
 
 All notable changes to `github.com/gokoda/porm`. Versions follow [semantic versioning](https://semver.org); before v1, a minor version may change the API.
 
-## Unreleased (planned v0.3.0)
+## v0.3.0 (2026-12-07)
 
 Persistence records: domain models with no tags and no porm import.
 
@@ -18,7 +18,7 @@ Persistence records: domain models with no tags and no porm import.
 
 - `WithRepo[T]` takes `RepoOption`s instead of `TableOption`s; `TableOption`s still pass as they are. A model that can't be mapped is now a start-up error from the module instead of a panic.
 - `NewRepo[T]` and `memdb.Repo[T]` take optional `RepoOption`s.
-- Requires core at 6a2e45c (unreleased, planned v0.2.0), whose `ddd.Root` has no tags.
+- Requires core v0.2.0, whose `ddd.Root` has no tags.
 
 ## v0.2.0 (2026-12-07)
 
