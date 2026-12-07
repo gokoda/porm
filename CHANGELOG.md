@@ -2,6 +2,12 @@
 
 All notable changes to `github.com/gokoda/porm`. Versions follow [semantic versioning](https://semver.org); before v1, a minor version may change the API.
 
+## Unreleased
+
+### Changed
+
+- Requires core v0.3.0 (pretty terminal logs and the start-up banner); no API change.
+
 ## v0.3.0 (2026-12-07)
 
 Persistence records: domain models with no tags and no porm import.

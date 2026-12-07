@@ -3,7 +3,7 @@ module github.com/gokoda/porm
 go 1.26.5
 
 require (
-	github.com/gokoda/core v0.2.0
+	github.com/gokoda/core v0.3.0
 	github.com/gokoda/ids v0.1.0
 	github.com/gokoda/plug/pg v0.1.0
 	github.com/jackc/pgx/v5 v5.13.0
