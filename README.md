@@ -119,6 +119,8 @@ Other types need a `type=` tag. `porm.Diff` returns the same statements without 
 
 Add `porm.OutboxSQL` to a migration, call `porm.CreateOutbox`, or let `Migrate` create it (`porm.Outbox()`, automatic with `AutoMigrate` and `WithRelay`). `Save` writes events there in the aggregate's transaction; `porm.AddToOutbox` writes other messages. Events carry their ID, aggregate type and version, and the request (correlation) and causing-event IDs from the context. The `Relay` wakes on `LISTEN/NOTIFY` as soon as a transaction with events commits and publishes them at least once and in order through any `event.Publisher`: one replica leads via an advisory lock, retryable failures are retried with backoff without letting later messages overtake, and messages rejected as invalid are marked failed and skipped.
 
+Events are written as JSON unless the service says otherwise. `porm.WithEncoder(e)` encodes them with any `event.Encoder`, and `WithRepo` uses the service's own when it has one, such as the catalog of [`plug/events`](https://github.com/gokoda/plug/tree/main/events), which writes each topic's events as JSON or as a protobuf envelope. An event the encoder skips (`event.ErrSkip`) isn't written. One it can't encode fails the save, so the aggregate isn't stored without its events.
+
 ## Tests without a database
 
 ```go

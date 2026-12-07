@@ -2,6 +2,17 @@
 
 All notable changes to `github.com/gokoda/porm`. Versions follow [semantic versioning](https://semver.org); before v1, a minor version may change the API.
 
+## Unreleased
+
+### Added
+
+- `WithEncoder(e)` (a `RepoOption`): `Save` encodes the outbox events with an `event.Encoder` instead of as JSON. Events it skips (`event.ErrSkip`) aren't written; an encoding error fails the save, which stores nothing.
+- `WithRepo` uses the service's `event.Encoder` when one is provided, such as the catalog from `github.com/gokoda/plug/events`; an explicit `WithEncoder` wins.
+
+### Changed
+
+- Requires core v0.4.0.
+
 ## v0.3.1 (2026-12-07)
 
 ### Changed

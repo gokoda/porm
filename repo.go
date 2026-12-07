@@ -41,6 +41,7 @@ package porm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -118,6 +119,7 @@ type Repo[T any] struct {
 	s     *model.Schema // the table's: T's, or the record's
 	m     *mapping      // nil unless Via
 	roles roles         // T's version, created and updated fields
+	enc   event.Encoder // nil: events are JSON
 }
 
 // roles are the fields of T that Repo sets on writes.
@@ -168,7 +170,7 @@ func must[T any](r *Repo[T], err error) *Repo[T] {
 func newRepo[T any](o StoreOpener, opts []RepoOption) (*Repo[T], error) {
 	c := collect(opts)
 	stored := reflect.TypeFor[T]()
-	r := &Repo[T]{}
+	r := &Repo[T]{enc: c.encoder}
 	if c.record != nil {
 		m, err := newMapping(stored, c.record)
 		if err != nil {
@@ -366,14 +368,34 @@ func (r *Repo[T]) save(ctx context.Context, m *T) error {
 	if len(evs) == 0 {
 		return nil
 	}
-	msgs, err := event.Marshal(evs...)
-	if err != nil {
+	msgs, err := r.encode(evs)
+	if err != nil || len(msgs) == 0 {
 		return err
 	}
 	for i := range msgs {
 		msgs[i].Headers = withTrace(ctx, msgs[i].Headers)
 	}
 	return r.st.AddMessages(ctx, msgs)
+}
+
+// encode turns recorded events into outbox messages: as JSON, or with the
+// repository's Encoder, leaving out the events it skips.
+func (r *Repo[T]) encode(evs []ddd.Envelope) ([]event.Message, error) {
+	if r.enc == nil {
+		return event.Marshal(evs...)
+	}
+	msgs := make([]event.Message, 0, len(evs))
+	for _, env := range evs {
+		m, err := r.enc.Encode(env)
+		if errors.Is(err, event.ErrSkip) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("porm: encode %s: %w", env.Name, err)
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, nil
 }
 
 // SaveAll saves several aggregates and their events in one transaction:

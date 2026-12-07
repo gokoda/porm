@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gokoda/core/event"
 	"github.com/gokoda/porm/internal/model"
 )
 
@@ -27,14 +28,25 @@ type Aggregate struct {
 	DeleteTime *time.Time `db:"delete_time,soft_delete"`
 }
 
-// RepoOption configures a repository: Via, and with WithRepo, the
-// TableOptions AutoMigrate uses.
+// RepoOption configures a repository: Via, WithEncoder, and with WithRepo,
+// the TableOptions AutoMigrate uses.
 type RepoOption interface{ applyRepo(*repoConfig) }
 
 type repoConfig struct {
-	record reflect.Type
-	table  []TableOption
+	record  reflect.Type
+	table   []TableOption
+	encoder event.Encoder
 }
+
+type encoderOption struct{ e event.Encoder }
+
+func (o encoderOption) applyRepo(c *repoConfig) { c.encoder = o.e }
+
+// WithEncoder encodes the events Save writes to the outbox with e instead
+// of as JSON; an event e skips (event.ErrSkip) isn't written. WithRepo
+// passes the service's event.Encoder, such as the catalog of
+// github.com/gokoda/plug/events, when there is one.
+func WithEncoder(e event.Encoder) RepoOption { return encoderOption{e} }
 
 func (o TableOption) applyRepo(c *repoConfig) { c.table = append(c.table, o) }
 

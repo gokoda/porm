@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"reflect"
 
+	"github.com/gokoda/core/di"
 	"github.com/gokoda/core/event"
 	"github.com/gokoda/core/gokoda"
 	"github.com/gokoda/plug/pg"
@@ -51,12 +52,25 @@ func WithRepo[T any](opts ...RepoOption) ModuleOption {
 			if auto {
 				// Depending on the migrator orders every user of the repository
 				// after it, so they start on the current schema.
-				b.Provide(func(db *pg.DB, _ *migrator) (*Repo[T], error) { return newRepo[T](pgOpener{db}, opts) })
+				b.Provide(func(db *pg.DB, enc di.Optional[event.Encoder], _ *migrator) (*Repo[T], error) {
+					return newRepo[T](pgOpener{db}, withEncoder(opts, enc))
+				})
 				return
 			}
-			b.Provide(func(db *pg.DB) (*Repo[T], error) { return newRepo[T](pgOpener{db}, opts) })
+			b.Provide(func(db *pg.DB, enc di.Optional[event.Encoder]) (*Repo[T], error) {
+				return newRepo[T](pgOpener{db}, withEncoder(opts, enc))
+			})
 		})
 	}
+}
+
+// withEncoder adds the service's event.Encoder, when it has one, before
+// the repository's own options, so an explicit WithEncoder still wins.
+func withEncoder(opts []RepoOption, enc di.Optional[event.Encoder]) []RepoOption {
+	if e, ok := enc.Get(); ok {
+		return append([]RepoOption{WithEncoder(e)}, opts...)
+	}
+	return opts
 }
 
 // WithRelay runs the outbox relay, publishing saved events through the
