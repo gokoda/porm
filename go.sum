@@ -43,8 +43,8 @@ github.com/go-logr/stdr v1.2.2/go.mod h1:mMo/vtBO5dYbehREoey6XUKy/eSumjCCveDpRre
 github.com/go-ole/go-ole v1.2.6/go.mod h1:pprOEPIfldk/42T2oK7lQ4v4JSDwmV0As9GaiUsvbm0=
 github.com/go-ole/go-ole v1.3.0 h1:Dt6ye7+vXGIKZ7Xtk4s6/xVdGDQynvom7xCFEdWr6uE=
 github.com/go-ole/go-ole v1.3.0/go.mod h1:5LS6F96DhAwUc7C+1HLexzMXY1xGRSryjyPPKW6zv78=
-github.com/gokoda/core v0.3.0 h1:pqfRLlU9+B2BH2ipO8e1qedt2Mq/lpBCLGiLABMyk/c=
-github.com/gokoda/core v0.3.0/go.mod h1:0fS9A0/d7ntgpvfzW7uEn5FmHC2SAMvCn8QD0RHLQCA=
+github.com/gokoda/core v0.4.0 h1:8DqurbRRJfKt5IExOGy8bCCfCgzOGsYjX39ZSoADQV8=
+github.com/gokoda/core v0.4.0/go.mod h1:0fS9A0/d7ntgpvfzW7uEn5FmHC2SAMvCn8QD0RHLQCA=
 github.com/gokoda/ids v0.1.0 h1:JEDhpYB3F0rc3UrpTP8hcJL8VHmkQ9Oq4Gl7SjWdfd4=
 github.com/gokoda/ids v0.1.0/go.mod h1:yW+Bijnnb13o4eVE9yUTsH+mbq3f8wo6qeO5gezYVwc=
 github.com/gokoda/plug/pg v0.1.0 h1:J3GmUp2548eKq3Zws1EZf5ccFInNhA+dAFwXZ+yzMdY=
