@@ -51,11 +51,44 @@ totals, err := porm.Raw[Total](ctx, db, `SELECT status, count(*) AS n FROM pay_r
 
 ## Mapping
 
-Mapping is automatic, so aggregates keep their state private and need no conversion code: every field, exported or not, maps to the snake_case of its name (`financialAccountID` → `financial_account_id`), embedded structs are flattened, and functions, channels and sync primitives are skipped. `ddd.Root` brings `id` (primary key), `version` (optimistic lock), `create_time` and `update_time` (stamped on insert and on every write) and `delete_time` (soft delete). Tags refine the rest: `db:"column"` renames, `db:"column,pk"`, `db:"column,version"`, `db:"column,created"`, `db:"column,updated"`, `db:"column,soft_delete"` (a `*time.Time`; queries skip deleted rows unless `.WithDeleted()`, `Purge` removes them), `db:"column,unique"` (checked by memdb; declare the constraint in your migration), and `db:"-"` skips a field. The table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
+Mapping is automatic, so aggregates keep their state private and need no conversion code: every field, exported or not, maps to the snake_case of its name (`financialAccountID` → `financial_account_id`), embedded structs are flattened, and functions, channels and sync primitives are skipped. `ddd.Root` brings `id` (primary key), `version` (optimistic lock), `create_time` and `update_time` (stamped on insert and on every write) and `delete_time` (soft delete). Tags refine the rest: `db:"column"` renames, `db:"column,pk"`, `db:"column,version"`, `db:"column,created"`, `db:"column,updated"`, `db:"column,soft_delete"` (a `*time.Time`; queries skip deleted rows unless `.WithDeleted()`, `Purge` removes them), `db:"column,unique"` (checked by memdb, and a unique index from `Migrate`), `db:"column,index"` (an index from `Migrate`), `db:"column,type=numeric(20,2)"` (the column type `Migrate` uses), and `db:"-"` skips a field; an empty name such as `db:",unique"` keeps the derived one. The table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
+
+## Migrations from the models
+
+There's no need to write SQL for the tables: porm can create them from the models and keep them up to date.
+
+```go
+porm.Module(
+	porm.WithRepo[employee.Employee](),
+	porm.WithRepo[payrun.PayRun](porm.Index("status", "create_time")),
+	porm.WithRelay(),
+	porm.AutoMigrate(), // at start-up, before anything uses the repositories
+)
+
+// or without modules:
+err := porm.Migrate(ctx, db, porm.TableOf[employee.Employee](), porm.TableOf[payrun.PayRun](), porm.Outbox())
+```
+
+`Migrate` runs in one transaction under an advisory lock, so replicas that start together migrate once. It creates missing tables (and the schema in `POSTGRES_SCHEMA`), adds the columns a model gains (`NOT NULL` with the zero value as default, so existing rows stay valid) and creates missing indexes. It never drops, renames or retypes anything: a column whose type differs from the model's, or that is `NOT NULL` where the model holds a pointer, stops the start-up with an error that says what to change by hand, and a leftover `NOT NULL` column the model no longer has is logged as a warning.
+
+| Go type | Column |
+| --- | --- |
+| `string` | `text` (`COLLATE "C"` for a primary key, so cursors order as Go does) |
+| `bool` | `boolean` |
+| `int8`, `int16`, `uint8` / `int32`, `uint16` / `int`, `int64`, `uint32` | `smallint` / `integer` / `bigint` |
+| `uint`, `uint64` | `numeric(20)` |
+| `float32` / `float64` | `real` / `double precision` |
+| `time.Time` | `timestamptz` |
+| `[]byte` / `json.RawMessage` | `bytea` / `jsonb` |
+| a `driver.Valuer` such as `ids.ID` | `text`, nullable |
+| other structs, slices, maps, arrays | `jsonb` (slices and maps nullable) |
+| `*T` | as `T`, nullable |
+
+Other types need a `type=` tag. `porm.Diff` returns the same statements without running them (`plan.SQL()`), for review or to commit as a goose migration; `AutoMigrate` also works next to `pg.WithMigrations`, which runs first, for what a model can't describe, such as data backfills.
 
 ## Outbox
 
-Add `porm.OutboxSQL` to a migration (or call `porm.CreateOutbox`). `Save` writes events there in the aggregate's transaction; `porm.AddToOutbox` writes other messages. Events carry their ID, aggregate type and version, and the request (correlation) and causing-event IDs from the context. The `Relay` wakes on `LISTEN/NOTIFY` as soon as a transaction with events commits and publishes them at least once and in order through any `event.Publisher`: one replica leads via an advisory lock, retryable failures are retried with backoff without letting later messages overtake, and messages rejected as invalid are marked failed and skipped.
+Add `porm.OutboxSQL` to a migration, call `porm.CreateOutbox`, or let `Migrate` create it (`porm.Outbox()`, automatic with `AutoMigrate` and `WithRelay`). `Save` writes events there in the aggregate's transaction; `porm.AddToOutbox` writes other messages. Events carry their ID, aggregate type and version, and the request (correlation) and causing-event IDs from the context. The `Relay` wakes on `LISTEN/NOTIFY` as soon as a transaction with events commits and publishes them at least once and in order through any `event.Publisher`: one replica leads via an advisory lock, retryable failures are retried with backoff without letting later messages overtake, and messages rejected as invalid are marked failed and skipped.
 
 ## Tests without a database
 

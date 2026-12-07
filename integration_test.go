@@ -65,6 +65,25 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 func freshDB(t *testing.T, withoutOutbox bool) *pg.DB {
 	t.Helper()
 	ctx := context.Background()
+	db := emptyDB(t)
+	if _, err := db.Exec(ctx, conformance.Schema); err != nil {
+		t.Fatal(err)
+	}
+	if !withoutOutbox {
+		if err := porm.CreateOutbox(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		if err := porm.CreateOutbox(ctx, db); err != nil {
+			t.Fatalf("CreateOutbox should be idempotent: %v", err)
+		}
+	}
+	return db
+}
+
+// emptyDB opens a DB on a new, empty schema.
+func emptyDB(t *testing.T) *pg.DB {
+	t.Helper()
+	ctx := context.Background()
 	schema := fmt.Sprintf("s%d", schemaN.Add(1))
 	db, err := pg.Open(ctx, pg.Config{URL: pgURL, Schema: schema}, pg.WithLogger(quiet))
 	if err != nil {
@@ -77,17 +96,6 @@ func freshDB(t *testing.T, withoutOutbox bool) *pg.DB {
 	})
 	if _, err := db.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := db.Exec(ctx, conformance.Schema); err != nil {
-		t.Fatal(err)
-	}
-	if !withoutOutbox {
-		if err := porm.CreateOutbox(ctx, db); err != nil {
-			t.Fatal(err)
-		}
-		if err := porm.CreateOutbox(ctx, db); err != nil {
-			t.Fatalf("CreateOutbox should be idempotent: %v", err)
-		}
 	}
 	return db
 }

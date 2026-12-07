@@ -1,6 +1,7 @@
 package porm
 
 import (
+	"context"
 	"log/slog"
 
 	"github.com/gokoda/core/event"
@@ -9,7 +10,15 @@ import (
 )
 
 // ModuleOption adds something to Module.
-type ModuleOption func(b *gokoda.Binder)
+type ModuleOption func(*moduleConfig)
+
+type moduleConfig struct {
+	repos  []func(b *gokoda.Binder, auto bool)
+	tables []Table
+	relay  []RelayOption
+	hasRel bool
+	auto   bool
+}
 
 // WithRepo provides a *Repo[T] over the service's *pg.DB. Embed it in a
 // repository adapter to add the domain's own queries:
@@ -19,30 +28,109 @@ type ModuleOption func(b *gokoda.Binder)
 //	func (r *PayRuns) ForPeriod(ctx context.Context, period string) (*payrun.PayRun, error) {
 //		return r.Where("period = ?", period).First(ctx)
 //	}
-func WithRepo[T any]() ModuleOption {
-	return func(b *gokoda.Binder) { b.Provide(NewRepo[T]) }
-}
-
-// WithRelay runs the outbox relay, publishing saved events through the
-// service's event.Publisher (pulsar.Module's WithPublisher provides one).
-func WithRelay(opts ...RelayOption) ModuleOption {
-	return func(b *gokoda.Binder) {
-		b.Provide(func(db *pg.DB, pub event.Publisher, logger *slog.Logger) *Relay {
-			return NewRelay(db, pub, append([]RelayOption{WithRelayLogger(logger)}, opts...)...)
+//
+// With AutoMigrate, T's table is created or extended at start-up; opts add
+// indexes to it (see TableOf).
+func WithRepo[T any](opts ...TableOption) ModuleOption {
+	return func(c *moduleConfig) {
+		c.tables = append(c.tables, TableOf[T](opts...))
+		c.repos = append(c.repos, func(b *gokoda.Binder, auto bool) {
+			if auto {
+				// Depending on the migrator orders every user of the repository
+				// after it, so they start on the current schema.
+				b.Provide(func(db *pg.DB, _ *migrator) *Repo[T] { return NewRepo[T](db) })
+				return
+			}
+			b.Provide(NewRepo[T])
 		})
 	}
 }
 
+// WithRelay runs the outbox relay, publishing saved events through the
+// service's event.Publisher (pulsar.Module's WithPublisher provides one).
+// With AutoMigrate, the outbox table is created at start-up too.
+func WithRelay(opts ...RelayOption) ModuleOption {
+	return func(c *moduleConfig) { c.hasRel, c.relay = true, append(c.relay, opts...) }
+}
+
+// AutoMigrate creates the tables of the WithRepo models (and the outbox,
+// with WithRelay) when the service starts, and adds the columns and indexes
+// they gain later; see Migrate for what it changes and what it refuses to.
+// It runs after pg.Module's goose migrations, so the two can be mixed.
+func AutoMigrate() ModuleOption { return func(c *moduleConfig) { c.auto = true } }
+
 // Module adds repositories and the outbox relay to a gokoda service; it
 // needs pg.Module for the database.
 //
-//	pg.Module(pg.WithMigrations(migrations.FS)),
-//	porm.Module(porm.WithRepo[payrun.PayRun](), porm.WithRepo[employee.Employee](), porm.WithRelay()),
+//	pg.Module(),
+//	porm.Module(
+//		porm.WithRepo[employee.Employee](),
+//		porm.WithRepo[payrun.PayRun](porm.Index("status", "create_time")),
+//		porm.WithRelay(),
+//		porm.AutoMigrate(),
+//	),
 func Module(opts ...ModuleOption) gokoda.Module {
+	var c moduleConfig
+	for _, o := range opts {
+		o(&c)
+	}
 	return gokoda.NewModule("porm", func(b *gokoda.Binder) error {
-		for _, o := range opts {
-			o(b)
+		if c.auto {
+			tables := c.tables
+			if c.hasRel {
+				tables = append(tables, Outbox())
+			}
+			for _, t := range tables {
+				if t.err != nil {
+					return t.err
+				}
+			}
+			b.Provide(func(db *pg.DB, logger *slog.Logger) *migrator {
+				return &migrator{db: db, tables: tables, log: logger}
+			})
+		}
+		for _, r := range c.repos {
+			r(b, c.auto)
+		}
+		if c.hasRel {
+			relayOpts := c.relay
+			if c.auto {
+				b.Provide(func(db *pg.DB, pub event.Publisher, logger *slog.Logger, _ *migrator) *Relay {
+					return NewRelay(db, pub, append([]RelayOption{WithRelayLogger(logger)}, relayOpts...)...)
+				})
+			} else {
+				b.Provide(func(db *pg.DB, pub event.Publisher, logger *slog.Logger) *Relay {
+					return NewRelay(db, pub, append([]RelayOption{WithRelayLogger(logger)}, relayOpts...)...)
+				})
+			}
 		}
 		return nil
 	})
 }
+
+// migrator is the component AutoMigrate adds: it runs Migrate on start.
+type migrator struct {
+	db     *pg.DB
+	tables []Table
+	log    *slog.Logger
+}
+
+func (m *migrator) Name() string { return "porm-migrate" }
+
+func (m *migrator) Start(ctx context.Context) error {
+	plan, err := migrate(ctx, m.db, m.tables)
+	if plan != nil {
+		for _, w := range plan.Warnings {
+			m.log.WarnContext(ctx, "schema drift", "detail", w)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if n := len(plan.Statements); n > 0 {
+		m.log.InfoContext(ctx, "migrated the schema", "statements", n)
+	}
+	return nil
+}
+
+func (m *migrator) Stop(context.Context) error { return nil }
