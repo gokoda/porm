@@ -93,8 +93,10 @@ func (t *Table) qualify(name string) string {
 
 // TableOf describes the table of model T for Migrate: its columns, primary
 // key, the indexes tagged on its fields and the ones opts add.
-func TableOf[T any](opts ...TableOption) Table {
-	s, err := model.Of[T](true)
+func TableOf[T any](opts ...TableOption) Table { return tableOf(reflect.TypeFor[T](), opts) }
+
+func tableOf(rt reflect.Type, opts []TableOption) Table {
+	s, err := model.OfType(rt, true)
 	if err != nil {
 		return Table{err: err}
 	}

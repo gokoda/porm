@@ -26,6 +26,19 @@ func env(t *testing.T) conformance.Env {
 
 func TestConformance(t *testing.T) { conformance.Run(t, env) }
 
+func TestConformanceVia(t *testing.T) {
+	conformance.Run(t, func(t *testing.T) conformance.Env {
+		db := New()
+		return conformance.Env{
+			Tx:        db,
+			PayRuns:   Repo[conformance.PayRun](db, porm.Via[conformance.PayRunRecord]()),
+			Employees: Repo[conformance.Employee](db, porm.Via[conformance.EmployeeRecord]()),
+			Accounts:  Repo[conformance.Account](db, porm.Via[conformance.AccountRecord]()),
+			Messages:  func(*testing.T) []event.Message { return db.Messages() },
+		}
+	})
+}
+
 var _ porm.Transactor = (*DB)(nil)
 
 func TestUnsupportedConditionsSayWhy(t *testing.T) {

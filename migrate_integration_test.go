@@ -190,6 +190,35 @@ func TestIntegrationMigrateRefusesConflicts(t *testing.T) {
 	}
 }
 
+// A domain type stored through a record: the record's table is created,
+// and nested private state round-trips through jsonb.
+func TestIntegrationViaMigrateAndRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	db := emptyDB(t)
+	if err := porm.Migrate(ctx, db, porm.TableOf[runRecord]()); err != nil {
+		t.Fatal(err)
+	}
+	repo := porm.NewRepo[run](db, porm.Via[runRecord]())
+	paid := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	r := newRun("run_1", "2026-12")
+	r.lines = []line{{employee: "emp_1", net: money{1500, "SLE"}, paidAt: &paid}}
+	r.totals = map[string]money{"SLE": {1500, "SLE"}}
+	if err := repo.Save(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Find(ctx, "run_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version() != 1 || got.period != "2026-12" || len(got.lines) != 1 || got.lines[0].net != (money{1500, "SLE"}) ||
+		!got.lines[0].paidAt.Equal(paid) || got.totals["SLE"] != (money{1500, "SLE"}) || !got.CreateTime().Equal(r.CreateTime()) {
+		t.Errorf("Find = %+v", got)
+	}
+	if err := repo.Save(ctx, newRun("run_2", "2026-12")); err == nil {
+		t.Error("duplicate period: no conflict from the record's unique index")
+	}
+}
+
 func TestIntegrationModuleAutoMigrate(t *testing.T) {
 	t.Setenv("POSTGRES_URL", pgURL)
 	t.Setenv("POSTGRES_SCHEMA", "auto_module_test")
@@ -201,7 +230,7 @@ func TestIntegrationModuleAutoMigrate(t *testing.T) {
 		Modules(
 			pg.Module(),
 			porm.Module(
-				porm.WithRepo[conformance.PayRun](porm.Index("status", "create_time")),
+				porm.WithRepo[conformance.PayRun](porm.Via[conformance.PayRunRecord](), porm.Index("status", "create_time")),
 				porm.WithRelay(porm.WithInterval(50*time.Millisecond)),
 				porm.AutoMigrate(),
 			),

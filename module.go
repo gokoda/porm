@@ -3,6 +3,7 @@ package porm
 import (
 	"context"
 	"log/slog"
+	"reflect"
 
 	"github.com/gokoda/core/event"
 	"github.com/gokoda/core/gokoda"
@@ -29,19 +30,31 @@ type moduleConfig struct {
 //		return r.Where("period = ?", period).First(ctx)
 //	}
 //
-// With AutoMigrate, T's table is created or extended at start-up; opts add
-// indexes to it (see TableOf).
-func WithRepo[T any](opts ...TableOption) ModuleOption {
+// Via stores T through a persistence record, keeping the domain free of
+// persistence:
+//
+//	porm.WithRepo[payrun.PayRun](porm.Via[records.PayRun](), porm.Index("status", "create_time"))
+//
+// With AutoMigrate, the table (T's, or the record's) is created or extended
+// at start-up, and Index and UniqueIndex add indexes to it (see TableOf).
+// A model or record that can't be mapped stops the start-up with the
+// reason.
+func WithRepo[T any](opts ...RepoOption) ModuleOption {
 	return func(c *moduleConfig) {
-		c.tables = append(c.tables, TableOf[T](opts...))
+		rc := collect(opts)
+		stored := reflect.TypeFor[T]()
+		if rc.record != nil {
+			stored = rc.record
+		}
+		c.tables = append(c.tables, tableOf(stored, rc.table))
 		c.repos = append(c.repos, func(b *gokoda.Binder, auto bool) {
 			if auto {
 				// Depending on the migrator orders every user of the repository
 				// after it, so they start on the current schema.
-				b.Provide(func(db *pg.DB, _ *migrator) *Repo[T] { return NewRepo[T](db) })
+				b.Provide(func(db *pg.DB, _ *migrator) (*Repo[T], error) { return newRepo[T](pgOpener{db}, opts) })
 				return
 			}
-			b.Provide(NewRepo[T])
+			b.Provide(func(db *pg.DB) (*Repo[T], error) { return newRepo[T](pgOpener{db}, opts) })
 		})
 	}
 }

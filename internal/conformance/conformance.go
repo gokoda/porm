@@ -92,6 +92,33 @@ CREATE TABLE accounts (
     deleted_at timestamptz
 );`
 
+// PayRunRecord, EmployeeRecord and AccountRecord store the models through
+// porm.Via: the same tables, so the suite runs unchanged through a mapping.
+type PayRunRecord struct {
+	porm.Aggregate
+	Status    string
+	Amount    int64
+	Note      *string
+	CreatedAt time.Time
+}
+
+func (PayRunRecord) TableName() string { return "pay_runs" }
+
+type EmployeeRecord struct {
+	ID   string `db:",pk"`
+	Name string
+}
+
+func (EmployeeRecord) TableName() string { return "employees" }
+
+type AccountRecord struct {
+	ID        string     `db:",pk"`
+	Email     string     `db:",unique"`
+	DeletedAt *time.Time `db:",soft_delete"`
+}
+
+func (AccountRecord) TableName() string { return "accounts" }
+
 // Env is one backend under test, fresh for each call of New.
 type Env struct {
 	Tx        porm.Transactor

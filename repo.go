@@ -19,7 +19,9 @@
 //
 // Mapping is automatic: every field, exported or not, maps to the
 // snake_case of its name (financialAccountID → financial_account_id), so
-// aggregates keep their state private and need no conversion code.
+// aggregates keep their state private and need no conversion code; Via
+// stores a domain type through a persistence record instead, so the domain
+// needs no tags either. ddd.Root and ddd.Entity are known by their type.
 // Functions, channels and sync primitives are skipped, and embedded structs
 // (such as ddd.Root) are flattened. Tags refine it: `db:"column"` renames a
 // column, `db:"column,pk"` marks the primary key, `db:"column,version"` the
@@ -39,6 +41,7 @@ package porm
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -108,37 +111,149 @@ func Tx(ctx context.Context, t Transactor, fn func(ctx context.Context) error, o
 	return t.Tx(ctx, fn, opts...)
 }
 
-// Repo reads and writes values of the struct type T.
+// Repo reads and writes values of the struct type T: stored as they are,
+// or through a persistence record (see Via).
 type Repo[T any] struct {
-	b Backend[T]
-	s *model.Schema
+	st    Store
+	s     *model.Schema // the table's: T's, or the record's
+	m     *mapping      // nil unless Via
+	roles roles         // T's version, created and updated fields
 }
 
-// NewRepo returns a Postgres repository for T. It panics if T can't be
-// mapped (no primary key, duplicate columns, bad tags): models are fixed at
-// compile time, so that is a programming error caught by the first test.
-func NewRepo[T any](db *pg.DB) *Repo[T] {
-	s := mustSchema[T]()
-	return &Repo[T]{b: newPGBackend[T](db, s), s: s}
+// roles are the fields of T that Repo sets on writes.
+type roles struct{ version, created, updated *model.Field }
+
+// NewRepo returns a Postgres repository for T; Via stores it through a
+// persistence record. It panics if T (or the record) can't be mapped: no
+// primary key, duplicate columns, bad tags, or fields Via can't match.
+// Models are fixed at compile time, so that is a programming error caught
+// by the first test; WithRepo reports it as a start-up error instead.
+func NewRepo[T any](db *pg.DB, opts ...RepoOption) *Repo[T] {
+	return must(newRepo[T](pgOpener{db}, opts))
 }
 
-// NewRepoWith returns a repository for T on another backend, such as
-// porm/memdb. It panics if T can't be mapped.
+// NewRepoOn returns a repository for T on the stores o opens, such as a
+// *memdb.DB, with the same options as NewRepo. It panics like NewRepo.
+func NewRepoOn[T any](o StoreOpener, opts ...RepoOption) *Repo[T] {
+	return must(newRepo[T](o, opts))
+}
+
+// NewRepoWith returns a repository for T on a typed Backend. It panics if
+// T can't be mapped.
 func NewRepoWith[T any](b Backend[T]) *Repo[T] {
-	return &Repo[T]{b: b, s: mustSchema[T]()}
+	return must(newRepo[T](fixedOpener{backendStore[T]{b}}, nil))
 }
 
-func mustSchema[T any]() *model.Schema {
-	s, err := model.Of[T](true)
+type pgOpener struct{ db *pg.DB }
+
+func (o pgOpener) OpenStore(t reflect.Type) (Store, error) {
+	s, err := model.OfType(t, true)
+	if err != nil {
+		return nil, err
+	}
+	return newPGStore(o.db, s), nil
+}
+
+type fixedOpener struct{ s Store }
+
+func (o fixedOpener) OpenStore(reflect.Type) (Store, error) { return o.s, nil }
+
+func must[T any](r *Repo[T], err error) *Repo[T] {
 	if err != nil {
 		panic(err)
 	}
-	return s
+	return r
+}
+
+func newRepo[T any](o StoreOpener, opts []RepoOption) (*Repo[T], error) {
+	c := collect(opts)
+	stored := reflect.TypeFor[T]()
+	r := &Repo[T]{}
+	if c.record != nil {
+		m, err := newMapping(stored, c.record)
+		if err != nil {
+			return nil, err
+		}
+		r.m, stored = m, c.record
+	}
+	s, err := model.OfType(stored, true)
+	if err != nil {
+		return nil, err
+	}
+	if r.st, err = o.OpenStore(stored); err != nil {
+		return nil, err
+	}
+	r.s = s
+	if r.m == nil {
+		r.roles = roles{s.Version, s.Created, s.Updated}
+		return r, nil
+	}
+	r.roles = roles{r.m.domainField(s.Version), r.m.domainField(s.Created), r.m.domainField(s.Updated)}
+	for _, role := range []struct {
+		rec, dom *model.Field
+		want     string
+	}{{s.Version, r.roles.version, "version"}, {s.Created, r.roles.created, "created"}, {s.Updated, r.roles.updated, "updated"}} {
+		if role.rec != nil && role.dom == nil {
+			return nil, fmt.Errorf("porm: %s's %s column %q needs a field in %s that porm copies (not one set in a hook)", c.record, role.want, role.rec.Column, reflect.TypeFor[T]())
+		}
+	}
+	if v := r.roles.version; v != nil && (v.Type.Kind() < reflect.Int || v.Type.Kind() > reflect.Int64) {
+		return nil, fmt.Errorf("porm: %s.%s holds the version and must be an integer", reflect.TypeFor[T](), v.GoName)
+	}
+	for _, f := range []*model.Field{r.roles.created, r.roles.updated} {
+		if f != nil && f.Type != reflect.TypeFor[time.Time]() {
+			return nil, fmt.Errorf("porm: %s.%s holds a time porm stamps and must be a time.Time", reflect.TypeFor[T](), f.GoName)
+		}
+	}
+	return r, nil
+}
+
+// row returns what the store writes for m: m itself, or its record.
+func (r *Repo[T]) row(m *T) (any, error) {
+	if r.m == nil {
+		return m, nil
+	}
+	return r.m.toRow(m)
+}
+
+// load returns the T a stored row holds.
+func (r *Repo[T]) load(row any) (*T, error) {
+	if r.m == nil {
+		return row.(*T), nil
+	}
+	d := new(T)
+	if err := r.m.fill(d, row); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func (r *Repo[T]) loadAll(rows []any) ([]*T, error) {
+	out := make([]*T, len(rows))
+	for i, row := range rows {
+		d, err := r.load(row)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = d
+	}
+	return out, nil
+}
+
+// field returns m's field f, settable.
+func field[T any](m *T, f *model.Field) reflect.Value {
+	return model.FieldAt(reflect.ValueOf(m).Elem(), f.Index)
 }
 
 // Find returns the row with the given primary key, or an errs.KindNotFound
 // error.
-func (r *Repo[T]) Find(ctx context.Context, id any) (*T, error) { return r.b.Find(ctx, id) }
+func (r *Repo[T]) Find(ctx context.Context, id any) (*T, error) {
+	row, err := r.st.Find(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return r.load(row)
+}
 
 // Insert adds m. A versioned model is stored at version 1 and m's version
 // is set to 1. A duplicate key is an errs.KindConflict error.
@@ -148,7 +263,7 @@ func (r *Repo[T]) Insert(ctx context.Context, m *T) error {
 		r.setVersion(m, 1)
 	}
 	undo := r.stamp(m, true)
-	if err := r.b.Insert(ctx, m); err != nil {
+	if err := r.write(m, func(row any) error { return r.st.Insert(ctx, row) }); err != nil {
 		if ok {
 			r.setVersion(m, old)
 		}
@@ -164,7 +279,7 @@ func (r *Repo[T]) Insert(ctx context.Context, m *T) error {
 // with code "version_conflict". A missing row is errs.KindNotFound.
 func (r *Repo[T]) Update(ctx context.Context, m *T) error {
 	undo := r.stamp(m, false)
-	if err := r.b.Update(ctx, m); err != nil {
+	if err := r.write(m, func(row any) error { return r.st.Update(ctx, row) }); err != nil {
 		undo()
 		return err
 	}
@@ -178,7 +293,8 @@ func (r *Repo[T]) Update(ctx context.Context, m *T) error {
 // a version check. m's version is set to the stored version.
 func (r *Repo[T]) Upsert(ctx context.Context, m *T) error {
 	undo := r.stamp(m, true)
-	v, err := r.b.Upsert(ctx, m)
+	var v int64
+	err := r.write(m, func(row any) (err error) { v, err = r.st.Upsert(ctx, row); return err })
 	if err != nil {
 		undo()
 		return err
@@ -193,7 +309,16 @@ func (r *Repo[T]) Upsert(ctx context.Context, m *T) error {
 // errs.KindNotFound error. If T has a soft_delete column (a *time.Time
 // tagged `db:"deleted_at,soft_delete"`), Delete sets it instead, and Find
 // and queries skip the row unless the query asks for WithDeleted.
-func (r *Repo[T]) Delete(ctx context.Context, id any) error { return r.b.Delete(ctx, id) }
+func (r *Repo[T]) Delete(ctx context.Context, id any) error { return r.st.Delete(ctx, id) }
+
+// write converts m to its stored row and runs fn with it.
+func (r *Repo[T]) write(m *T, fn func(row any) error) error {
+	row, err := r.row(m)
+	if err != nil {
+		return err
+	}
+	return fn(row)
+}
 
 // Save stores an aggregate and its recorded events in one transaction
 // (joining the one in ctx, if any). A versioned model at version 0 is
@@ -208,7 +333,7 @@ func (r *Repo[T]) Delete(ctx context.Context, id any) error { return r.b.Delete(
 // restored: reload it before retrying.
 func (r *Repo[T]) Save(ctx context.Context, m *T) error {
 	before, versioned := r.version(m)
-	err := r.b.Tx(ctx, func(ctx context.Context) error { return r.save(ctx, m) })
+	err := r.st.Tx(ctx, func(ctx context.Context) error { return r.save(ctx, m) })
 	if err != nil {
 		if versioned {
 			r.setVersion(m, before)
@@ -248,7 +373,7 @@ func (r *Repo[T]) save(ctx context.Context, m *T) error {
 	for i := range msgs {
 		msgs[i].Headers = withTrace(ctx, msgs[i].Headers)
 	}
-	return r.b.AddMessages(ctx, msgs)
+	return r.st.AddMessages(ctx, msgs)
 }
 
 // SaveAll saves several aggregates and their events in one transaction:
@@ -259,7 +384,7 @@ func (r *Repo[T]) SaveAll(ctx context.Context, ms ...*T) error {
 	for i, m := range ms {
 		before[i], _ = r.version(m)
 	}
-	err := r.b.Tx(ctx, func(ctx context.Context) error {
+	err := r.st.Tx(ctx, func(ctx context.Context) error {
 		for _, m := range ms {
 			if err := r.save(ctx, m); err != nil {
 				return err
@@ -268,7 +393,7 @@ func (r *Repo[T]) SaveAll(ctx context.Context, ms ...*T) error {
 		return nil
 	})
 	if err != nil {
-		if r.s.Version != nil {
+		if r.roles.version != nil {
 			for i, m := range ms {
 				r.setVersion(m, before[i])
 			}
@@ -298,9 +423,19 @@ func (r *Repo[T]) InsertAll(ctx context.Context, ms ...*T) error {
 		}
 		undos[i] = r.stamp(m, true)
 	}
-	if err := r.b.InsertAll(ctx, ms); err != nil {
+	rows := make([]any, len(ms))
+	var err error
+	for i, m := range ms {
+		if rows[i], err = r.row(m); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = r.st.InsertAll(ctx, rows)
+	}
+	if err != nil {
 		for i, m := range ms {
-			if r.s.Version != nil {
+			if r.roles.version != nil {
 				r.setVersion(m, before[i])
 			}
 			undos[i]()
@@ -312,11 +447,11 @@ func (r *Repo[T]) InsertAll(ctx context.Context, ms ...*T) error {
 
 // Purge removes the row with the given primary key, even if the model has
 // a soft_delete column, or returns an errs.KindNotFound error.
-func (r *Repo[T]) Purge(ctx context.Context, id any) error { return r.b.Purge(ctx, id) }
+func (r *Repo[T]) Purge(ctx context.Context, id any) error { return r.st.Purge(ctx, id) }
 
 // Restore undoes a soft delete. It returns an errs.KindNotFound error if no
 // soft-deleted row has that key, and an error if T has no soft_delete column.
-func (r *Repo[T]) Restore(ctx context.Context, id any) error { return r.b.Restore(ctx, id) }
+func (r *Repo[T]) Restore(ctx context.Context, id any) error { return r.st.Restore(ctx, id) }
 
 // Query starts an empty query: every row, unordered.
 func (r *Repo[T]) Query() *Query[T] { return &Query[T]{r: r} }
@@ -335,13 +470,12 @@ func (r *Repo[T]) Limit(n int) *Query[T] { return r.Query().Limit(n) }
 // microsecond precision Postgres keeps). The returned function restores both, for a write
 // that fails.
 func (r *Repo[T]) stamp(m *T, insert bool) (undo func()) {
-	ptr := reflect.ValueOf(m)
 	var fields []*model.Field
-	if r.s.Updated != nil {
-		fields = append(fields, r.s.Updated)
+	if r.roles.updated != nil {
+		fields = append(fields, r.roles.updated)
 	}
-	if insert && r.s.Created != nil {
-		fields = append(fields, r.s.Created)
+	if insert && r.roles.created != nil {
+		fields = append(fields, r.roles.created)
 	}
 	if len(fields) == 0 {
 		return func() {}
@@ -349,10 +483,10 @@ func (r *Repo[T]) stamp(m *T, insert bool) (undo func()) {
 	now := time.Now().UTC().Truncate(time.Microsecond) // Postgres keeps microseconds
 	old := make([]reflect.Value, len(fields))
 	for i, f := range fields {
-		v := r.s.Value(ptr, f)
+		v := field(m, f)
 		old[i] = reflect.ValueOf(v.Interface())
 		at := now
-		if f == r.s.Created {
+		if f == r.roles.created {
 			// keep a creation time the model already has, at storage precision
 			if t := v.Interface().(time.Time); !t.IsZero() {
 				at = t.UTC().Truncate(time.Microsecond)
@@ -362,20 +496,20 @@ func (r *Repo[T]) stamp(m *T, insert bool) (undo func()) {
 	}
 	return func() {
 		for i, f := range fields {
-			r.s.Value(ptr, f).Set(old[i])
+			field(m, f).Set(old[i])
 		}
 	}
 }
 
 func (r *Repo[T]) version(m *T) (int64, bool) {
-	if r.s.Version == nil {
+	if r.roles.version == nil {
 		return 0, false
 	}
-	return r.s.Value(reflect.ValueOf(m), r.s.Version).Int(), true
+	return field(m, r.roles.version).Int(), true
 }
 
 func (r *Repo[T]) setVersion(m *T, v int64) {
-	r.s.Value(reflect.ValueOf(m), r.s.Version).SetInt(v)
+	field(m, r.roles.version).SetInt(v)
 }
 
 // ErrNotFound reports whether err is an errs.KindNotFound error, for

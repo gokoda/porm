@@ -98,7 +98,11 @@ func (q *Query[T]) All(ctx context.Context) ([]*T, error) {
 	if err != nil {
 		return nil, err
 	}
-	return q.r.b.Select(ctx, sp)
+	rows, err := q.r.st.Select(ctx, sp)
+	if err != nil {
+		return nil, err
+	}
+	return q.r.loadAll(rows)
 }
 
 // First returns the first matching row, or an errs.KindNotFound error.
@@ -108,14 +112,14 @@ func (q *Query[T]) First(ctx context.Context) (*T, error) {
 		return nil, err
 	}
 	sp.Limit = 1
-	rows, err := q.r.b.Select(ctx, sp)
+	rows, err := q.r.st.Select(ctx, sp)
 	if err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
 		return nil, errs.NotFound("no matching %s", q.r.s.Table)
 	}
-	return rows[0], nil
+	return q.r.load(rows[0])
 }
 
 // Count returns the number of matching rows, ignoring Order, Limit and After.
@@ -124,7 +128,7 @@ func (q *Query[T]) Count(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return q.r.b.Count(ctx, Spec{Where: sp.Where, WithDeleted: sp.WithDeleted})
+	return q.r.st.Count(ctx, Spec{Where: sp.Where, WithDeleted: sp.WithDeleted})
 }
 
 // Exists reports whether any row matches.
@@ -134,7 +138,7 @@ func (q *Query[T]) Exists(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	sp.Order, sp.Limit = nil, 1
-	rows, err := q.r.b.Select(ctx, sp)
+	rows, err := q.r.st.Select(ctx, sp)
 	return len(rows) > 0, err
 }
 
@@ -161,19 +165,21 @@ func (q *Query[T]) Page(ctx context.Context) (Page[T], error) {
 		return Page[T]{}, err
 	}
 	sp.Limit = size + 1
-	rows, err := q.r.b.Select(ctx, sp)
+	rows, err := q.r.st.Select(ctx, sp)
 	if err != nil {
 		return Page[T]{}, err
 	}
 	var p Page[T]
 	if len(rows) > size {
 		rows = rows[:size]
-		next, err := model.EncodeCursor(q.r.s, sp.Order, reflect.ValueOf(rows[size-1]))
+		next, err := model.EncodeCursor(q.r.s, sp.Order, reflect.ValueOf(rows[size-1])) // the stored row: cursors use its columns
 		if err != nil {
 			return Page[T]{}, err
 		}
 		p.Next = next
 	}
-	p.Items = rows
+	if p.Items, err = q.r.loadAll(rows); err != nil {
+		return Page[T]{}, err
+	}
 	return p, nil
 }

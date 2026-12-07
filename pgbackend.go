@@ -17,30 +17,30 @@ import (
 	"github.com/gokoda/porm/internal/model"
 )
 
-// pgBackend is the Postgres Backend.
-type pgBackend[T any] struct {
+// pgStore is the Postgres Store.
+type pgStore struct {
 	db    *pg.DB
 	s     *model.Schema
 	table string // quoted
 }
 
-func newPGBackend[T any](db *pg.DB, s *model.Schema) *pgBackend[T] {
-	return &pgBackend[T]{db: db, s: s, table: ident(s.Table)}
+func newPGStore(db *pg.DB, s *model.Schema) *pgStore {
+	return &pgStore{db: db, s: s, table: ident(s.Table)}
 }
 
-func (b *pgBackend[T]) Tx(ctx context.Context, fn func(context.Context) error, opts ...pg.TxOption) error {
+func (b *pgStore) Tx(ctx context.Context, fn func(context.Context) error, opts ...pg.TxOption) error {
 	return b.db.Tx(ctx, fn, opts...)
 }
 
 // alive is " AND <soft_delete> IS NULL" for soft-deleting models, else "".
-func (b *pgBackend[T]) alive() string {
+func (b *pgStore) alive() string {
 	if sd := b.s.SoftDelete; sd != nil {
 		return " AND " + ident(sd.Column) + " IS NULL"
 	}
 	return ""
 }
 
-func (b *pgBackend[T]) Find(ctx context.Context, id any) (*T, error) {
+func (b *pgStore) Find(ctx context.Context, id any) (any, error) {
 	sql := "SELECT " + columnList(b.s) + " FROM " + b.table + " WHERE " + ident(b.s.PK.Column) + " = $1" + b.alive()
 	rows, err := b.query(ctx, sql, id)
 	if err != nil {
@@ -52,7 +52,7 @@ func (b *pgBackend[T]) Find(ctx context.Context, id any) (*T, error) {
 	return rows[0], nil
 }
 
-func (b *pgBackend[T]) Select(ctx context.Context, sp Spec) ([]*T, error) {
+func (b *pgStore) Select(ctx context.Context, sp Spec) ([]any, error) {
 	sql, args, err := selectSQL(b.s, sp, false)
 	if err != nil {
 		return nil, errs.Wrap(err, errs.KindUnknown, "%s", err.Error())
@@ -60,7 +60,7 @@ func (b *pgBackend[T]) Select(ctx context.Context, sp Spec) ([]*T, error) {
 	return b.query(ctx, sql, args...)
 }
 
-func (b *pgBackend[T]) Count(ctx context.Context, sp Spec) (int64, error) {
+func (b *pgStore) Count(ctx context.Context, sp Spec) (int64, error) {
 	sql, args, err := selectSQL(b.s, sp, true)
 	if err != nil {
 		return 0, errs.Wrap(err, errs.KindUnknown, "%s", err.Error())
@@ -72,16 +72,15 @@ func (b *pgBackend[T]) Count(ctx context.Context, sp Spec) (int64, error) {
 
 // query runs sql and scans every row, whose columns must be the schema's
 // columns in order.
-func (b *pgBackend[T]) query(ctx context.Context, sql string, args ...any) ([]*T, error) {
+func (b *pgStore) query(ctx context.Context, sql string, args ...any) ([]any, error) {
 	rows, err := b.db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*T
+	var out []any
 	for rows.Next() {
-		m := new(T)
-		ptr := reflect.ValueOf(m)
+		ptr := reflect.New(b.s.Type)
 		dest := make([]any, len(b.s.Fields))
 		for i, f := range b.s.Fields {
 			dest[i] = b.s.Addr(ptr, f)
@@ -89,12 +88,12 @@ func (b *pgBackend[T]) query(ctx context.Context, sql string, args ...any) ([]*T
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		out = append(out, m)
+		out = append(out, ptr.Interface())
 	}
 	return out, rows.Err()
 }
 
-func (b *pgBackend[T]) values(m *T) []any {
+func (b *pgStore) values(m any) []any {
 	ptr := reflect.ValueOf(m)
 	vals := make([]any, len(b.s.Fields))
 	for i, f := range b.s.Fields {
@@ -103,13 +102,13 @@ func (b *pgBackend[T]) values(m *T) []any {
 	return vals
 }
 
-func (b *pgBackend[T]) Insert(ctx context.Context, m *T) error {
+func (b *pgStore) Insert(ctx context.Context, m any) error {
 	sql := "INSERT INTO " + b.table + " (" + columnList(b.s) + ") VALUES (" + placeholders(1, len(b.s.Fields)) + ")"
 	_, err := b.db.Exec(ctx, sql, b.values(m)...)
 	return err
 }
 
-func (b *pgBackend[T]) Update(ctx context.Context, m *T) error {
+func (b *pgStore) Update(ctx context.Context, m any) error {
 	ptr := reflect.ValueOf(m)
 	id := b.s.Value(ptr, b.s.PK).Interface()
 	var sets []string
@@ -150,7 +149,7 @@ func (b *pgBackend[T]) Update(ctx context.Context, m *T) error {
 	return model.NotFound(b.s, id)
 }
 
-func (b *pgBackend[T]) Upsert(ctx context.Context, m *T) (int64, error) {
+func (b *pgStore) Upsert(ctx context.Context, m any) (int64, error) {
 	vals := b.values(m)
 	var sets []string
 	for i, f := range b.s.Fields {
@@ -179,7 +178,7 @@ func (b *pgBackend[T]) Upsert(ctx context.Context, m *T) (int64, error) {
 	return v, err
 }
 
-func (b *pgBackend[T]) Delete(ctx context.Context, id any) error {
+func (b *pgStore) Delete(ctx context.Context, id any) error {
 	sd := b.s.SoftDelete
 	if sd == nil {
 		return b.Purge(ctx, id)
@@ -188,11 +187,11 @@ func (b *pgBackend[T]) Delete(ctx context.Context, id any) error {
 		ident(b.s.PK.Column)+" = $1 AND "+ident(sd.Column)+" IS NULL")
 }
 
-func (b *pgBackend[T]) Purge(ctx context.Context, id any) error {
+func (b *pgStore) Purge(ctx context.Context, id any) error {
 	return b.affectOne(ctx, id, "DELETE FROM "+b.table+" WHERE "+ident(b.s.PK.Column)+" = $1")
 }
 
-func (b *pgBackend[T]) Restore(ctx context.Context, id any) error {
+func (b *pgStore) Restore(ctx context.Context, id any) error {
 	sd := b.s.SoftDelete
 	if sd == nil {
 		return errs.New(errs.KindUnknown, "porm: %s has no soft_delete column to restore", b.s.Table)
@@ -202,7 +201,7 @@ func (b *pgBackend[T]) Restore(ctx context.Context, id any) error {
 }
 
 // affectOne runs a statement keyed by id and reports not found if no row changed.
-func (b *pgBackend[T]) affectOne(ctx context.Context, id any, sql string) error {
+func (b *pgStore) affectOne(ctx context.Context, id any, sql string) error {
 	tag, err := b.db.Exec(ctx, sql, id)
 	if err != nil {
 		return err
@@ -216,7 +215,7 @@ func (b *pgBackend[T]) affectOne(ctx context.Context, id any, sql string) error 
 // maxParams keeps multi-row inserts under Postgres's 65535-parameter limit.
 const maxParams = 60000
 
-func (b *pgBackend[T]) InsertAll(ctx context.Context, ms []*T) error {
+func (b *pgStore) InsertAll(ctx context.Context, ms []any) error {
 	cols := len(b.s.Fields)
 	perStmt := max(1, maxParams/cols)
 	for start := 0; start < len(ms); start += perStmt {
@@ -238,7 +237,7 @@ func (b *pgBackend[T]) InsertAll(ctx context.Context, ms []*T) error {
 	return nil
 }
 
-func (b *pgBackend[T]) AddMessages(ctx context.Context, msgs []event.Message) error {
+func (b *pgStore) AddMessages(ctx context.Context, msgs []event.Message) error {
 	return addMessages(ctx, b.db, msgs)
 }
 

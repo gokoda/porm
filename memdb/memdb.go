@@ -23,6 +23,7 @@ package memdb
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -43,14 +44,20 @@ type DB struct {
 // New returns an empty in-memory database.
 func New() *DB { return &DB{tables: map[string]map[any]any{}} }
 
-// Repo returns a repository for T stored in db. It panics if T can't be
-// mapped, like porm.NewRepo.
-func Repo[T any](db *DB) *porm.Repo[T] {
-	s, err := model.Of[T](true)
+// Repo returns a repository for T stored in db, with the same options as
+// porm.NewRepo (such as porm.Via). It panics if T can't be mapped, like
+// porm.NewRepo.
+func Repo[T any](db *DB, opts ...porm.RepoOption) *porm.Repo[T] {
+	return porm.NewRepoOn[T](db, opts...)
+}
+
+// OpenStore implements porm.StoreOpener: the table of struct type t.
+func (db *DB) OpenStore(t reflect.Type) (porm.Store, error) {
+	s, err := model.OfType(t, true)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-	return porm.NewRepoWith[T](&backend[T]{db: db, s: s})
+	return &table{db: db, s: s}, nil
 }
 
 // Messages returns a copy of the messages written to the outbox, in order.

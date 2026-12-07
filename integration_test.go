@@ -137,6 +137,19 @@ func TestIntegrationConformance(t *testing.T) {
 	})
 }
 
+func TestIntegrationConformanceVia(t *testing.T) {
+	conformance.Run(t, func(t *testing.T) conformance.Env {
+		db := freshDB(t, false)
+		return conformance.Env{
+			Tx:        db,
+			PayRuns:   porm.NewRepo[conformance.PayRun](db, porm.Via[conformance.PayRunRecord]()),
+			Employees: porm.NewRepo[conformance.Employee](db, porm.Via[conformance.EmployeeRecord]()),
+			Accounts:  porm.NewRepo[conformance.Account](db, porm.Via[conformance.AccountRecord]()),
+			Messages:  func(t *testing.T) []event.Message { return outbox(t, db) },
+		}
+	})
+}
+
 func TestIntegrationRaw(t *testing.T) {
 	db := freshDB(t, false)
 	ctx := context.Background()
