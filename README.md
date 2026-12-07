@@ -51,7 +51,36 @@ totals, err := porm.Raw[Total](ctx, db, `SELECT status, count(*) AS n FROM pay_r
 
 ## Mapping
 
-Mapping is automatic, so aggregates keep their state private and need no conversion code: every field, exported or not, maps to the snake_case of its name (`financialAccountID` → `financial_account_id`), embedded structs are flattened, and functions, channels and sync primitives are skipped. `ddd.Root` brings `id` (primary key), `version` (optimistic lock), `create_time` and `update_time` (stamped on insert and on every write) and `delete_time` (soft delete). Tags refine the rest: `db:"column"` renames, `db:"column,pk"`, `db:"column,version"`, `db:"column,created"`, `db:"column,updated"`, `db:"column,soft_delete"` (a `*time.Time`; queries skip deleted rows unless `.WithDeleted()`, `Purge` removes them), `db:"column,unique"` (checked by memdb, and a unique index from `Migrate`), `db:"column,index"` (an index from `Migrate`), `db:"column,type=numeric(20,2)"` (the column type `Migrate` uses), and `db:"-"` skips a field; an empty name such as `db:",unique"` keeps the derived one. The table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
+Mapping is automatic, so aggregates keep their state private and need no conversion code: every field, exported or not, maps to the snake_case of its name (`financialAccountID` → `financial_account_id`), embedded structs are flattened, and functions, channels and sync primitives are skipped. `ddd.Root`, which porm recognises by its type (it has no tags), brings `id` (primary key), `version` (optimistic lock), `create_time` and `update_time` (stamped on insert and on every write) and `delete_time` (soft delete). Tags refine the rest: `db:"column"` renames, `db:"column,pk"`, `db:"column,version"`, `db:"column,created"`, `db:"column,updated"`, `db:"column,soft_delete"` (a `*time.Time`; queries skip deleted rows unless `.WithDeleted()`, `Purge` removes them), `db:"column,unique"` (checked by memdb, and a unique index from `Migrate`), `db:"column,index"` (an index from `Migrate`), `db:"column,type=numeric(20,2)"` (the column type `Migrate` uses), and `db:"-"` skips a field; an empty name such as `db:",unique"` keeps the derived one. The table is `TableName()` or the snake_case plural of the type (`PayRun` → `pay_runs`).
+
+## Persistence records: pure domain models
+
+Storing aggregates directly is the shortest path. To keep the domain free of persistence (no tags, no porm import), give the repository a record type that lives in your infrastructure package; porm copies between the two by itself:
+
+```go
+// domain/payrun: no tags, no porm
+type PayRun struct {
+	ddd.Root
+	period   string
+	status   Status
+	payslips []Payslip
+}
+
+// infrastructure/records: the table
+type PayRun struct {
+	porm.Aggregate                    // id, version, create_time, update_time, delete_time
+	Period   string `db:",unique"`
+	Status   string
+	Payslips []Payslip                // jsonb; records.Payslip mirrors payrun.Payslip
+}
+
+func (PayRun) TableName() string { return "pay_runs" }
+
+payruns := porm.NewRepo[payrun.PayRun](db, porm.Via[records.PayRun]())          // or memdb.Repo[…](mem, porm.Via[…]())
+porm.WithRepo[payrun.PayRun](porm.Via[records.PayRun](), porm.Index("status", "create_time")) // in porm.Module
+```
+
+The repository still takes and returns `*payrun.PayRun`; queries, ordering and cursors use the record's columns, and `Migrate` creates the record's table. Fields pair up by name, ignoring case and underscores (`totalMinor` ↔ `TotalMinor`, `ddd.Root` ↔ `porm.Aggregate`). Values convert between named types of the same kind (`Status` ↔ `string`), through pointers, slices, arrays and maps, and between structs field by field; nothing is shared between the two. Every field must have its counterpart, or the repository refuses to start and names it, so a field added to the aggregate can't be dropped silently. For shapes that don't line up, the record may implement `FromDomain(*payrun.PayRun) error` (fills the record after porm's copy) and `ToDomain(*payrun.PayRun) error` (restores the domain through its own API); the `error` results are optional.
 
 ## Migrations from the models
 

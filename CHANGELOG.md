@@ -2,6 +2,24 @@
 
 All notable changes to `github.com/gokoda/porm`. Versions follow [semantic versioning](https://semver.org); before v1, a minor version may change the API.
 
+## v0.3.0 (2026-12-07)
+
+Persistence records: domain models with no tags and no porm import.
+
+### Added
+
+- `Via[R]()` stores a domain type through a persistence record `R` in the infrastructure layer. The repository keeps taking and returning the domain type; the record is the table (its tags, its columns in queries, its table for `Migrate`). porm copies between the two by field name (ignoring case and underscores), converting named types, pointers, slices, arrays, maps and nested structs, and always copying. Unmatched fields stop the repository from being made, naming each one. Optional `FromDomain(*D) [error]` and `ToDomain(*D) [error]` methods on `*R` handle fields that don't line up.
+- `Aggregate`: the record side of `ddd.Root` (id, version, create, update and delete times).
+- `RepoOption` for `NewRepo`, `memdb.Repo` and `WithRepo`: `Via`, and with `WithRepo` the `Index` and `UniqueIndex` table options.
+- `Store` and `StoreOpener`: the type-erased storage interface porm's Postgres store and memdb implement; `NewRepoOn[T](opener, opts...)` makes a repository on any opener.
+- `ddd.Root` and `ddd.Entity` are recognised by their type, so they need no tags (core v0.2.0 drops them).
+
+### Changed
+
+- `WithRepo[T]` takes `RepoOption`s instead of `TableOption`s; `TableOption`s still pass as they are. A model that can't be mapped is now a start-up error from the module instead of a panic.
+- `NewRepo[T]` and `memdb.Repo[T]` take optional `RepoOption`s.
+- Requires core v0.2.0.
+
 ## v0.2.0 (2026-12-07)
 
 Tables from the models: a service no longer needs SQL migration files for its repositories.
